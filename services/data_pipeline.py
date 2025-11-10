@@ -162,26 +162,31 @@ class DataPipeline:
     
     def get_inference_data(self, 
                           symbol: str,
-                          lookback_days: int = 250) -> pd.DataFrame:
+                          lookback_days: int = 250,
+                          end_date: Optional[str] = None) -> pd.DataFrame:
         """
         Get data prepared for inference (prediction) - no targets
         
         Args:
             symbol: Stock ticker symbol
             lookback_days: Number of historical days to fetch
+            end_date: Optional end date cutoff for inference window
             
         Returns:
             DataFrame ready for prediction
         """
         from datetime import datetime, timedelta
         
-        end_date = datetime.now()
-        start_date = end_date - timedelta(days=lookback_days)
+        if end_date is None:
+            end_dt = datetime.now()
+        else:
+            end_dt = pd.to_datetime(end_date)
+        start_dt = end_dt - timedelta(days=lookback_days)
         
         return self.get_processed_data(
             symbol=symbol,
-            start_date=start_date.strftime('%Y-%m-%d'),
-            end_date=end_date.strftime('%Y-%m-%d'),
+            start_date=start_dt.strftime('%Y-%m-%d'),
+            end_date=end_dt.strftime('%Y-%m-%d'),
             include_sentiment=True,
             include_targets=False  # No targets for inference
         )

@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 from typing import Dict, List, Tuple, Optional
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from collections import deque
 import gymnasium as gym
 from gymnasium import spaces
@@ -67,6 +67,9 @@ class TradingEnvironment(gym.Env):
         self.volatilities = None
         self.regimes = None
         
+        # Add timestamps for portfolio history
+        self.data_timestamps = None # Store actual datetime objects
+        
         # State variables
         self.reset()
     
@@ -75,13 +78,15 @@ class TradingEnvironment(gym.Env):
                  predictions: np.ndarray,
                  uncertainties: np.ndarray,
                  volatilities: np.ndarray,
-                 regimes: np.ndarray):
+                 regimes: np.ndarray,
+                 timestamps: List[datetime]): # Add timestamps parameter
         """Set episode data"""
         self.prices = prices
         self.predictions = predictions
         self.uncertainties = uncertainties
         self.volatilities = volatilities
         self.regimes = regimes
+        self.data_timestamps = timestamps
         self.max_steps = len(prices) - 1
     
     def reset(self, seed=None, options=None):
@@ -93,6 +98,8 @@ class TradingEnvironment(gym.Env):
         self.current_step = 0
         self.portfolio_value = self.initial_capital
         self.trade_history = []
+        self.portfolio_value_history = [self.initial_capital] # Initialize with starting capital
+        self.timestamps = [self.data_timestamps[0]] if self.data_timestamps and len(self.data_timestamps) > 0 else []
         
         return self._get_observation(), {}
     
@@ -166,6 +173,12 @@ class TradingEnvironment(gym.Env):
         # Update portfolio value
         old_portfolio = self.portfolio_value
         self.portfolio_value = self.portfolio_value * (1 + position_return) - transaction_cost
+        
+        # Record portfolio value history
+        self.portfolio_value_history.append(self.portfolio_value)
+        # Record the timestamp for this step
+        if self.data_timestamps and self.current_step < len(self.data_timestamps):
+            self.timestamps.append(self.data_timestamps[self.current_step])
         
         # Calculate reward (risk-adjusted return)
         reward = self._calculate_reward(position_return, transaction_cost)
@@ -293,6 +306,7 @@ class PortfolioManager:
              uncertainties: np.ndarray,
              volatilities: np.ndarray,
              regimes: np.ndarray,
+             timestamps: List[datetime],
              total_timesteps: int = 10000) -> Dict:
         """
         Train the RL agent
@@ -303,6 +317,7 @@ class PortfolioManager:
             uncertainties: Prediction uncertainties
             volatilities: Volatilities
             regimes: Market regimes
+            timestamps: List of datetime objects for historical data
             total_timesteps: Training timesteps
             
         Returns:
@@ -311,13 +326,13 @@ class PortfolioManager:
         logger.info(f"Training PPO agent for {total_timesteps} timesteps...")
         
         # Set environment data
-        self.env.set_data(prices, predictions, uncertainties, volatilities, regimes)
+        self.env.set_data(prices, predictions, uncertainties, volatilities, regimes, timestamps)
         
         # Train
         self.agent.learn(total_timesteps=total_timesteps, reset_num_timesteps=False)
         
         # Evaluate
-        results = self.evaluate(prices, predictions, uncertainties, volatilities, regimes)
+        results = self.evaluate(prices, predictions, uncertainties, volatilities, regimes, timestamps)
         
         logger.info(f"Training complete. Final return: {results['total_return']:.2f}%")
         
@@ -328,9 +343,10 @@ class PortfolioManager:
                 predictions: np.ndarray,
                 uncertainties: np.ndarray,
                 volatilities: np.ndarray,
-                regimes: np.ndarray) -> Dict:
+                regimes: np.ndarray,
+                timestamps: List[datetime]) -> Dict:
         """Evaluate agent performance"""
-        self.env.set_data(prices, predictions, uncertainties, volatilities, regimes)
+        self.env.set_data(prices, predictions, uncertainties, volatilities, regimes, timestamps)
         
         obs, _ = self.env.reset()
         done = False
@@ -405,6 +421,66 @@ class PortfolioManager:
             'total_trades': len(self.trade_history),
             'transaction_cost_pct': self.transaction_cost * 100
         }
+    
+    def get_portfolio_performance_metrics(self, risk_free_rate: float = 0.0) -> Dict:
+        """
+        Calculate and return comprehensive portfolio performance metrics.
+
+        Args:
+            risk_free_rate: Annualized risk-free rate (e.g., 0.02 for 2%).
+
+        Returns:
+            A dictionary containing total return, annualized return, volatility, and Sharpe ratio.
+        """
+        if not self.env.portfolio_value_history or len(self.env.portfolio_value_history) < 2:
+            return {
+                'total_return': 0.0,
+                'annualized_return': 0.0,
+                'volatility': 0.0,
+                'sharpe_ratio': 0.0,
+                'num_data_points': len(self.env.portfolio_value_history)
+            }
+
+        portfolio_values = np.array(self.env.portfolio_value_history)
+        returns = (portfolio_values[1:] - portfolio_values[:-1]) / portfolio_values[:-1]
+
+        # Total Return
+        total_return = (portfolio_values[-1] / portfolio_values[0] - 1) * 100
+
+        # Annualized Return (assuming daily data for now, need actual time period for accuracy)
+        # For simplicity, if we have N daily data points, we can annualize roughly.
+        num_days = len(portfolio_values) -1
+        if num_days > 0:
+            annualization_factor = 252 / num_days # Approx trading days in a year
+            annualized_return = ((1 + (total_return/100)) ** annualization_factor - 1) * 100
+        else:
+            annualized_return = 0.0
+
+        # Volatility (Annualized Standard Deviation of Returns)
+        daily_volatility = np.std(returns)
+        annualized_volatility = daily_volatility * np.sqrt(252) * 100 # Assuming 252 trading days
+
+        # Sharpe Ratio (assuming risk_free_rate is annualized)
+        if annualized_volatility > 0:
+            sharpe_ratio = (annualized_return - risk_free_rate * 100) / annualized_volatility
+        else:
+            sharpe_ratio = 0.0
+
+        return {
+            'total_return': total_return,
+            'annualized_return': annualized_return,
+            'volatility': annualized_volatility,
+            'sharpe_ratio': sharpe_ratio,
+            'num_data_points': len(portfolio_values)
+        }
+
+    def get_portfolio_history(self) -> List[Dict]:
+        """
+        Get the history of portfolio values over time.
+        """
+        return [{'timestamp': self.env.timestamps[i] if len(self.env.timestamps) > i else None, 
+                 'portfolio_value': val} 
+                for i, val in enumerate(self.env.portfolio_value_history)]
 
 
 if __name__ == "__main__":
@@ -423,13 +499,16 @@ if __name__ == "__main__":
     volatilities = np.abs(np.random.randn(n_steps) * 0.015)
     regimes = np.random.randint(0, 3, n_steps)
     
+    # Create timestamps for the synthetic data
+    timestamps = [datetime.now() - timedelta(days=n_steps - 1 - i) for i in range(n_steps)]
+    
     # Initialize manager
     manager = PortfolioManager(initial_capital=10000.0)
     
     # Train
     print("\n🔧 Training RL agent...")
     results = manager.train(
-        prices, predictions, uncertainties, volatilities, regimes,
+        prices, predictions, uncertainties, volatilities, regimes, timestamps,
         total_timesteps=5000
     )
     
@@ -451,3 +530,15 @@ if __name__ == "__main__":
     )
     print(f"  Recommended action: {['Strong Sell', 'Sell', 'Hold', 'Buy', 'Strong Buy'][action]}")
     print(f"  Target position: {position:.2f}")
+
+    # Get and print portfolio performance metrics
+    print(f"\n📈 Portfolio Performance Metrics:")
+    metrics = manager.get_portfolio_performance_metrics()
+    for metric, value in metrics.items():
+        print(f"  {metric.replace('_', ' ').title()}: {value:.2f}")
+
+    # Get and print portfolio history (sample a few points)
+    print(f"\n📜 Portfolio History (last 5 points):")
+    history = manager.get_portfolio_history()
+    for entry in history[-5:]:
+        print(f"  Date: {entry['timestamp'].strftime('%Y-%m-%d')}, Value: ${entry['portfolio_value']:.2f}")

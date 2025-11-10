@@ -122,6 +122,10 @@ class ARIMAGARCHForecaster(BaseForecaster):
             predictions = forecast.values if hasattr(forecast, 'values') else forecast
             
             # Calculate uncertainty from confidence intervals
+            # Ensure conf_int is a DataFrame before using .iloc
+            if isinstance(conf_int, np.ndarray):
+                conf_int = pd.DataFrame(conf_int)
+
             lower = conf_int.iloc[:, 0].values
             upper = conf_int.iloc[:, 1].values
             uncertainties = (upper - lower) / 2

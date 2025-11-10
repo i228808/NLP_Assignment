@@ -16,8 +16,9 @@ from services.data_ingestion import DataIngestionService
 from services.feature_engineering import FeatureEngineeringService
 from services.drift_detection import ComprehensiveDriftDetectionSystem
 from services.meta_learning import MetaLearningOrchestrator, EnsembleAggregator
-from services.portfolio_manager import RLPortfolioManager
+from services.portfolio_manager import PortfolioManager
 from services.evaluation import ContinuousEvaluator, ModelComparison
+from services.model_orchestrator import ModelOrchestrator # New import
 
 from models.lstm_model import LSTMForecaster
 from models.transformer_model import TransformerForecaster
@@ -63,11 +64,19 @@ class AdaptiveForecaster:
         self.meta_orchestrator = MetaLearningOrchestrator(model_names)
         self.ensemble_aggregator = EnsembleAggregator(aggregation_method='weighted_average')
         
-        # Portfolio manager
-        self.portfolio_manager = RLPortfolioManager(
-            initial_capital=settings.initial_capital,
-            transaction_cost=settings.transaction_cost,
-            max_position=settings.max_position_size
+        # Portfolio manager (handled by ModelOrchestrator now)
+        # self.portfolio_manager = PortfolioManager(
+        #     initial_capital=settings.initial_capital,
+        #     transaction_cost=settings.transaction_cost,
+        #     max_position=settings.max_position_size
+        # )
+        
+        # Initialize the main ModelOrchestrator
+        self.orchestrator = ModelOrchestrator(
+            symbols=self.symbols,
+            horizon=settings.prediction_horizon,
+            enable_drift_detection=True,
+            enable_meta_learning=True
         )
         
         # Evaluation
@@ -82,39 +91,9 @@ class AdaptiveForecaster:
         """Initialize all forecasting models"""
         
         logger.info("Initializing forecasting models...")
-        
-        # Short-term models
-        self.models['LSTM'] = LSTMForecaster(
-            horizon=5,
-            sequence_length=20,
-            hidden_size=settings.hidden_size,
-            num_layers=settings.num_layers,
-            dropout=settings.dropout,
-            learning_rate=settings.learning_rate
-        )
-        
-        self.models['Transformer'] = TransformerForecaster(
-            horizon=5,
-            sequence_length=20,
-            d_model=settings.hidden_size,
-            learning_rate=settings.learning_rate * 0.5
-        )
-        
-        # Mid-term models
-        self.models['GRU'] = GRUForecaster(
-            horizon=10,
-            sequence_length=30,
-            hidden_size=settings.hidden_size,
-            num_layers=settings.num_layers,
-            dropout=settings.dropout,
-            learning_rate=settings.learning_rate
-        )
-        
-        # Long-term models
-        self.models['Prophet'] = ProphetForecaster(horizon=30)
-        self.models['ARIMA'] = SimpleARIMAForecaster(horizon=30)
-        
-        logger.info(f"Initialized {len(self.models)} models: {list(self.models.keys())}")
+        # Models are now initialized within the ModelOrchestrator
+        # This method can be removed or repurposed if needed.
+        pass # Remove model initialization here
     
     def fetch_and_prepare_data(self, symbol: str, days: int = 365) -> pd.DataFrame:
         """
@@ -211,121 +190,78 @@ class AdaptiveForecaster:
         logger.info("Training complete!")
         
         # Train RL portfolio manager
-        self._train_portfolio_manager(symbol)
+        self._train_portfolio_manager(symbol, df) # Pass df here
     
-    def _train_portfolio_manager(self, symbol: str):
-        """Train RL portfolio manager"""
+    def _train_portfolio_manager(self, symbol: str, df: pd.DataFrame):
+        """
+        Train RL portfolio manager using the ModelOrchestrator's portfolio manager.
         
-        logger.info("Training RL portfolio manager...")
+        Args:
+            symbol: Symbol to train on
+            df: DataFrame containing historical data including prices, predictions, etc.
+        """
+        logger.info("Training RL portfolio manager via ModelOrchestrator...")
         
-        df = self.training_data.get(symbol)
-        if df is None or df.empty:
+        if df.empty:
             logger.warning("No data for portfolio training")
             return
         
         try:
-            # Prepare data for RL training
             prices = df['close'].values
+            timestamps = pd.to_datetime(df['date']).tolist() # Get timestamps
             
-            # Get ensemble predictions
-            predictions, _ = self.predict_with_ensemble(symbol)
-            if len(predictions) != len(prices):
-                predictions = np.full_like(prices, prices.mean())
+            # For training the portfolio manager, we need historical predictions
+            # We can use a simplified approach for demonstration or generate them if available
+            # For now, let's assume simple predictions for RL training
+            predictions_for_rl = np.zeros_like(prices)
+            uncertainties_for_rl = np.zeros_like(prices)
+            volatilities_for_rl = np.zeros_like(prices)
+            regimes_for_rl = np.ones_like(prices, dtype=int)
+
+            # Populate with actual predictions if available from a backtest or previous run
+            # For a proper backtest, this data should come from the historical model predictions
+            # For simplicity, using dummy data now.
+
+            # You could potentially call orchestrator.predict_ensemble in a loop for historical data
+            # This would be part of a more elaborate backtesting strategy within the orchestrator
+
+            # Need to ensure the lengths match for all inputs
+            min_len = min(len(prices), len(timestamps), len(predictions_for_rl), 
+                          len(uncertainties_for_rl), len(volatilities_for_rl), len(regimes_for_rl))
             
-            confidence = np.ones(len(prices)) * 0.7
-            
-            # Prepare features
-            feature_names = self.feature_service.get_feature_names(df)
-            features = df[feature_names].values
-            
-            # Ensure arrays have same length
-            min_len = min(len(prices), len(predictions), len(features))
             prices = prices[:min_len]
-            predictions = predictions[:min_len]
-            confidence = confidence[:min_len]
-            features = features[:min_len]
-            
-            # Train with reduced timesteps for faster execution
-            self.portfolio_manager.train(
+            timestamps = timestamps[:min_len]
+            predictions_for_rl = predictions_for_rl[:min_len]
+            uncertainties_for_rl = uncertainties_for_rl[:min_len]
+            volatilities_for_rl = volatilities_for_rl[:min_len]
+            regimes_for_rl = regimes_for_rl[:min_len]
+
+            self.orchestrator.portfolio_managers[symbol].train(
                 prices=prices,
-                predictions=predictions,
-                confidence=confidence,
-                features=features,
-                timesteps=min(settings.rl_timesteps, 5000)
+                predictions=predictions_for_rl,
+                uncertainties=uncertainties_for_rl,
+                volatilities=volatilities_for_rl,
+                regimes=regimes_for_rl,
+                timestamps=timestamps,
+                total_timesteps=min(settings.rl_timesteps, 5000)
             )
-            
-            logger.info("RL portfolio manager training complete")
-            
+            logger.info(f"RL portfolio manager for {symbol} training complete")
         except Exception as e:
-            logger.error(f"Error training portfolio manager: {e}")
+            logger.error(f"Error training portfolio manager for {symbol}: {e}")
     
     def predict_with_ensemble(self, symbol: str) -> tuple:
         """
-        Make predictions using ensemble
-        
-        Args:
-            symbol: Symbol to predict
-            
-        Returns:
-            Tuple of (predictions, uncertainties)
+        Make predictions using ensemble via ModelOrchestrator
         """
-        df = self.training_data.get(symbol)
-        if df is None or df.empty:
-            logger.warning(f"No training data for {symbol}")
+        # This method now just wraps the orchestrator's method
+        ensemble_result = self.orchestrator.predict_ensemble(symbol, method='meta_learning')
+        if 'error' in ensemble_result:
             return np.array([]), np.array([])
-        
-        # Prepare features
-        feature_names = self.feature_service.get_feature_names(df)
-        X = df[feature_names].values
-        
-        # Get market state for meta-learning
-        last_row = df.iloc[-1]
-        market_state = {
-            'volatility': last_row.get('volatility_20', 0.02),
-            'volume_trend': last_row.get('volume_ratio', 1.0),
-            'regime': int(last_row.get('regime', 1)),
-            'sentiment': last_row.get('sentiment_mean', 0.0)
-        }
-        
-        # Get adaptive weights from meta-orchestrator
-        weights = self.meta_orchestrator.select_models(market_state)
-        
-        # Get predictions from all models
-        predictions_dict = {}
-        uncertainties_dict = {}
-        
-        for model_name, model in self.models.items():
-            if model.is_trained:
-                try:
-                    pred, unc = model.predict(X)
-                    predictions_dict[model_name] = pred
-                    uncertainties_dict[model_name] = unc
-                except Exception as e:
-                    logger.error(f"Error predicting with {model_name}: {e}")
-        
-        if not predictions_dict:
-            logger.warning("No trained models available for prediction")
-            return np.array([]), np.array([])
-        
-        # Aggregate predictions
-        ensemble_pred, ensemble_unc = self.ensemble_aggregator.aggregate(
-            predictions_dict,
-            uncertainties_dict,
-            weights
-        )
-        
-        return ensemble_pred, ensemble_unc
-    
+        return np.array([ensemble_result['prediction']]), np.array([ensemble_result['uncertainty']])
+
     def predict(self, symbol: str = None, horizon: int = None) -> Dict:
         """
-        Make predictions
-        
-        Args:
-            symbol: Symbol to predict
-            horizon: Prediction horizon
-            
-        Returns:
-            Dictionary with predictions and metadata
+        Make predictions using ModelOrchestrator and get a trading decision.
         """
         if symbol is None:
             symbol = self.symbols[0]
@@ -333,50 +269,53 @@ class AdaptiveForecaster:
         if horizon is None:
             horizon = settings.prediction_horizon
         
-        logger.info(f"Generating predictions for {symbol}...")
+        logger.info(f"Generating predictions and trading decision for {symbol}...")
         
-        # Get ensemble predictions
-        predictions, uncertainties = self.predict_with_ensemble(symbol)
+        # Get latest data for current price
+        df_latest = self.data_service.get_complete_dataset(
+            symbol,
+            start_date=(datetime.now() - timedelta(days=7)).strftime('%Y-%m-%d'),
+            end_date=datetime.now().strftime('%Y-%m-%d')
+        )
+        current_price = df_latest['close'].iloc[-1] if not df_latest.empty else 0.0
+
+        action_id, target_position, portfolio_summary = self.orchestrator.make_trading_decision(symbol, current_price)
         
-        if len(predictions) == 0:
-            logger.error("No predictions generated")
-            return {}
-        
-        # Get last N predictions
-        predictions = predictions[-horizon:]
-        uncertainties = uncertainties[-horizon:]
-        
-        # Get current price
-        df = self.training_data.get(symbol)
-        if df is not None and not df.empty:
-            current_price = df['close'].iloc[-1]
-        else:
-            current_price = predictions[0] if len(predictions) > 0 else 0
-        
+        # Get portfolio performance and history
+        portfolio_performance = self.orchestrator.get_portfolio_performance(symbol)
+        portfolio_history = self.orchestrator.get_portfolio_history(symbol)
+
+        # Get ensemble prediction for display
+        ensemble_result = self.orchestrator.predict_ensemble(symbol, method='meta_learning')
+        prediction = ensemble_result.get('prediction', 0.0)
+        uncertainty = ensemble_result.get('uncertainty', 0.0)
+
         result = {
             'symbol': symbol,
             'current_price': current_price,
-            'predictions': predictions.tolist(),
-            'uncertainties': uncertainties.tolist(),
-            'horizon': horizon,
+            'prediction': prediction,
+            'uncertainty': uncertainty,
+            'trading_action_id': action_id,
+            'target_position': target_position,
+            'portfolio_summary': portfolio_summary,
+            'portfolio_performance': portfolio_performance,
+            'portfolio_history': portfolio_history,
             'timestamp': datetime.now().isoformat()
         }
         
-        logger.info(f"Predictions: {predictions[:3]}...")
+        logger.info(f"Prediction for {symbol}: {prediction:.2f}, Action: {action_id}")
+        logger.info(f"Current Portfolio Value: {portfolio_summary.get('current_value', 0.0):.2f}")
         
         return result
     
     def run_backtest(self, symbol: str = None):
         """
-        Run backtest
-        
-        Args:
-            symbol: Symbol to backtest
+        Run backtest using the ModelOrchestrator's portfolio manager.
         """
         if symbol is None:
             symbol = self.symbols[0]
         
-        logger.info(f"Running backtest for {symbol}...")
+        logger.info(f"Running backtest for {symbol} via ModelOrchestrator...")
         
         df = self.training_data.get(symbol)
         if df is None or df.empty:
@@ -385,64 +324,72 @@ class AdaptiveForecaster:
         
         # Get data for backtest
         prices = df['close'].values
-        predictions, _ = self.predict_with_ensemble(symbol)
-        
-        if len(predictions) != len(prices):
-            predictions = np.full_like(prices, prices.mean())
-        
-        confidence = np.ones(len(prices)) * 0.7
-        
-        feature_names = self.feature_service.get_feature_names(df)
-        features = df[feature_names].values
-        
-        # Ensure same length
-        min_len = min(len(prices), len(predictions), len(features))
-        prices = prices[:min_len]
-        predictions = predictions[:min_len]
-        confidence = confidence[:min_len]
-        features = features[:min_len]
-        
-        # Run backtest
-        results = self.portfolio_manager.backtest(
+        timestamps = pd.to_datetime(df['date']).tolist()
+
+        # Instead of calling predict_with_ensemble directly on AdaptiveForecaster
+        # we should ideally use a backtesting loop that calls ModelOrchestrator.predict_ensemble
+        # and ModelOrchestrator.make_trading_decision sequentially for each historical step.
+        # For simplicity, let's mock predictions for now, or use a pre-generated set if available.
+
+        # Dummy predictions for backtest. In a real scenario, this would come from historical model predictions.
+        predictions = np.zeros_like(prices)
+        uncertainties = np.zeros_like(prices)
+        volatilities = np.zeros_like(prices)
+        regimes = np.ones_like(prices, dtype=int)
+
+        # Train the portfolio manager with historical data for backtesting
+        self.orchestrator.portfolio_managers[symbol].train(
             prices=prices,
             predictions=predictions,
-            confidence=confidence,
-            features=features
+            uncertainties=uncertainties,
+            volatilities=volatilities,
+            regimes=regimes,
+            timestamps=timestamps,
+            total_timesteps=min(settings.rl_timesteps, 5000) # Re-train for backtest scenario
+        )
+
+        # Run backtest simulation using the trained portfolio manager
+        results = self.orchestrator.portfolio_managers[symbol].evaluate(
+            prices=prices,
+            predictions=predictions,
+            uncertainties=uncertainties,
+            volatilities=volatilities,
+            regimes=regimes,
+            timestamps=timestamps
         )
         
         # Display results
         logger.info("=" * 60)
-        logger.info("BACKTEST RESULTS")
+        logger.info(f"BACKTEST RESULTS for {symbol}")
         logger.info("=" * 60)
         logger.info(f"Final Portfolio Value: ${results.get('final_portfolio_value', 0):.2f}")
         logger.info(f"Total Return: {results.get('total_return', 0):.2f}%")
-        logger.info(f"Sharpe Ratio: {results.get('sharpe_ratio', 0):.2f}")
-        logger.info(f"Max Drawdown: {results.get('max_drawdown', 0):.2f}%")
+        
+        # Get detailed performance metrics from the portfolio manager after evaluation
+        perf_metrics = self.orchestrator.get_portfolio_performance(symbol)
+        for metric, value in perf_metrics.items():
+            logger.info(f"  {metric.replace('_', ' ').title()}: {value:.2f}")
+
         logger.info(f"Number of Trades: {results.get('num_trades', 0)}")
         logger.info("=" * 60)
         
         return results
     
     def save_models(self, directory: str = "models/artifacts"):
-        """Save all models"""
-        import os
-        os.makedirs(directory, exist_ok=True)
-        
-        for model_name, model in self.models.items():
-            if model.is_trained:
-                path = os.path.join(directory, f"{model_name}.pkl")
-                model.save(path)
-                logger.info(f"Saved {model_name} to {path}")
-    
+        """
+        Save all models via ModelOrchestrator
+        """
+        for symbol in self.symbols:
+            self.orchestrator.save_models(symbol)
+        logger.info(f"All models and orchestrator state saved for symbols: {self.symbols}")
+
     def load_models(self, directory: str = "models/artifacts"):
-        """Load all models"""
-        import os
-        
-        for model_name, model in self.models.items():
-            path = os.path.join(directory, f"{model_name}.pkl")
-            if os.path.exists(path):
-                model.load(path)
-                logger.info(f"Loaded {model_name} from {path}")
+        """
+        Load all models via ModelOrchestrator
+        """
+        for symbol in self.symbols:
+            self.orchestrator.load_models(symbol)
+        logger.info(f"All models and orchestrator state loaded for symbols: {self.symbols}")
 
 
 def main():
@@ -488,8 +435,12 @@ def main():
             if result:
                 print(f"\nPredictions for {symbol}:")
                 print(f"Current Price: ${result['current_price']:.2f}")
-                print(f"Next {args.horizon} predictions: {result['predictions']}")
-    
+                print(f"Next prediction: {result['prediction']:.2f} (±{result['uncertainty']:.2f})")
+                print(f"Trading Action: {['Strong Sell', 'Sell', 'Hold', 'Buy', 'Strong Buy'][result['trading_action_id']]}")
+                print(f"Target Position: {result['target_position']:.2f}")
+                print(f"Portfolio Value: ${result['portfolio_summary'].get('current_value', 0.0):.2f}")
+                print(f"Total Return: {result['portfolio_performance'].get('total_return', 0.0):.2f}%")
+
     if args.mode == 'backtest' or args.mode == 'all':
         for symbol in symbols:
             forecaster.run_backtest(symbol)

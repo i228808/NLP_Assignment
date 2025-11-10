@@ -4,11 +4,12 @@ Implements continuous learning, model specialization, and regime-based training
 """
 import numpy as np
 import pandas as pd
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 import logging
 from datetime import datetime, timedelta
 from collections import deque
 import torch
+from torch.utils.data import DataLoader, TensorDataset
 
 from services.data_pipeline import DataPipeline
 from models.lstm_model import LSTMForecaster
@@ -16,6 +17,8 @@ from models.gru_model import GRUForecaster
 from models.transformer_model import TransformerForecaster
 from models.prophet_model import ProphetForecaster
 from models.arima_garch_model import ARIMAGARCHForecaster
+from services.true_adaptive_learning import IncrementalLearner, ContinualLearningOrchestrator
+from services.evaluation import ContinuousEvaluator # New import
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -115,8 +118,17 @@ class ContinuousLearningEngine:
             model: deque(maxlen=50) for model in ModelSpecialization.SPECIALIZATIONS.keys()
         }
         
+        # Continuous Evaluators for each model-symbol pair
+        self.evaluators: Dict[Tuple[str, str], ContinuousEvaluator] = {}
+        for symbol in self.symbols:
+            for model_name in ModelSpecialization.SPECIALIZATIONS.keys():
+                self.evaluators[(symbol, model_name)] = ContinuousEvaluator()
+
         # Initialize specialized models
         self.models = self._initialize_specialized_models()
+        self.orchestrator = ContinualLearningOrchestrator(
+            {name: learner.model for name, learner in self.models.items() if isinstance(learner, IncrementalLearner)}
+        )
         
         logger.info("ContinuousLearningEngine initialized")
         logger.info("=" * 70)
@@ -137,23 +149,25 @@ class ContinuousLearningEngine:
         
         for model_name, spec in ModelSpecialization.SPECIALIZATIONS.items():
             if model_name == 'LSTM':
-                models[model_name] = LSTMForecaster(
+                model_instance = LSTMForecaster(
                     horizon=spec['horizon'],
                     sequence_length=spec['lookback'],
                     hidden_size=128,  # Larger for better accuracy
                     num_layers=3,
                     dropout=0.2
                 )
+                models[model_name] = IncrementalLearner(model_instance, use_ewc=True)
             elif model_name == 'GRU':
-                models[model_name] = GRUForecaster(
+                model_instance = GRUForecaster(
                     horizon=spec['horizon'],
                     sequence_length=spec['lookback'],
                     hidden_size=128,
                     num_layers=3,
                     dropout=0.2
                 )
+                models[model_name] = IncrementalLearner(model_instance, use_ewc=True)
             elif model_name == 'Transformer':
-                models[model_name] = TransformerForecaster(
+                model_instance = TransformerForecaster(
                     horizon=spec['horizon'],
                     sequence_length=spec['lookback'],
                     d_model=128,
@@ -161,6 +175,7 @@ class ContinuousLearningEngine:
                     num_layers=4,
                     dropout=0.2
                 )
+                models[model_name] = IncrementalLearner(model_instance, use_ewc=True)
             elif model_name == 'Prophet':
                 models[model_name] = ProphetForecaster(
                     horizon=spec['horizon']
@@ -296,7 +311,12 @@ class ContinuousLearningEngine:
                 mse = mean_squared_error(y_val[mask], predictions[mask])
                 mae = mean_absolute_error(y_val[mask], predictions[mask])
                 
-                # Store performance
+                # Store performance in ContinuousEvaluator
+                evaluator = self.evaluators[(symbol, model_name)]
+                for pred, act in zip(predictions[mask], y_val[mask]):
+                    evaluator.evaluate_prediction(pred, act)
+
+                # Store performance for adaptive retraining
                 self.performance_windows[model_name].append(mae)
                 
                 result = {
@@ -358,11 +378,53 @@ class ContinuousLearningEngine:
         logger.info(f"\n📡 ONLINE UPDATE: {model_name} for {symbol}")
         logger.info(f"New data points: {len(new_data)}")
         
+        spec = ModelSpecialization.SPECIALIZATIONS[model_name]
+        
+        # For deep learning models, use the IncrementalLearner
+        if model_name in ['LSTM', 'GRU', 'Transformer']:
+            learner = self.models[model_name]
+            
+            # Prepare new_data for IncrementalLearner
+            features = self.data_pipeline.get_feature_names(new_data)
+            target_col = f'target_return_{spec["horizon"]}'
+            
+            if target_col not in new_data.columns:
+                logger.warning(f"Target {target_col} not found in new_data for {model_name}")
+                return {'status': 'skipped', 'reason': 'no_target_in_new_data'}
+
+            new_data_cleaned = new_data.replace([np.inf, -np.inf], np.nan).dropna(subset=[target_col])
+            if len(new_data_cleaned) == 0:
+                logger.warning(f"No valid data after cleaning for {model_name}")
+                return {'status': 'skipped', 'reason': 'no_valid_data_after_cleaning'}
+            
+            X_new = torch.tensor(new_data_cleaned[features].values, dtype=torch.float32)
+            y_new = torch.tensor(new_data_cleaned[target_col].values, dtype=torch.float32).unsqueeze(1)
+            
+            new_dataset = TensorDataset(X_new, y_new)
+            new_data_loader = DataLoader(new_dataset, batch_size=16, shuffle=False)
+            
+            result = learner.incremental_update(new_data_loader)
+            learner.consolidate_knowledge(new_data_loader) # Consolidate knowledge after update
+            
+            # Evaluate online update performance using ContinuousEvaluator
+            evaluator = self.evaluators[(symbol, model_name)]
+            # Make predictions on the new data to evaluate
+            model_instance = learner.model # Get the underlying model from the learner
+            if hasattr(model_instance, 'predict'):
+                # Assuming X_new has the correct shape for prediction
+                online_predictions, _ = model_instance.predict(X_new.cpu().numpy()) 
+                online_actuals = y_new.cpu().numpy().flatten()
+
+                for pred, act in zip(online_predictions, online_actuals):
+                    evaluator.evaluate_prediction(pred, act)
+
+            return result
+        
+        # Fallback for other models or if IncrementalLearner is not used
         # Add to experience buffer
         for _, row in new_data.iterrows():
             self.experience_buffers[symbol].append(row.to_dict())
         
-        spec = ModelSpecialization.SPECIALIZATIONS[model_name]
         model = self.models[model_name]
         
         # For deep learning models: fine-tune on recent data

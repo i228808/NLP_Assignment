@@ -35,7 +35,7 @@ app.add_middleware(
 
 # Global state
 orchestrator: Optional[ModelOrchestrator] = None
-portfolio_managers: Dict[str, PortfolioManager] = {}
+# portfolio_managers: Dict[str, PortfolioManager] = {} # Removed, now managed by orchestrator
 
 
 # Pydantic models for request/response
@@ -59,13 +59,55 @@ class PredictRequest(BaseModel):
 
 class PortfolioActionRequest(BaseModel):
     symbol: str = Field(..., description="Stock symbol")
-    portfolio_value: float = Field(..., description="Current portfolio value", gt=0)
-    current_position: float = Field(0.0, description="Current position", ge=-1, le=1)
+    # Removed portfolio_value and current_position as they are managed by the orchestrator's PortfolioManager
+    current_price: float = Field(..., description="Current price of the asset", gt=0)
 
 
 class UpdateActualRequest(BaseModel):
     symbol: str = Field(..., description="Stock symbol")
     actual_value: float = Field(..., description="Actual observed value")
+
+
+class PortfolioSummaryResponse(BaseModel):
+    initial_capital: float
+    current_value: float
+    current_position: float
+    total_trades: int
+    transaction_cost_pct: float
+
+
+class PortfolioPerformanceResponse(BaseModel):
+    total_return: float
+    annualized_return: float
+    volatility: float
+    sharpe_ratio: float
+    num_data_points: int
+
+
+class PortfolioHistoryEntry(BaseModel):
+    timestamp: Optional[datetime]
+    portfolio_value: float
+
+
+class PortfolioHistoryResponse(BaseModel):
+    symbol: str
+    history: List[PortfolioHistoryEntry]
+
+
+class PortfolioActionResponse(BaseModel):
+    status: str
+    symbol: str
+    action: str
+    action_id: int
+    target_position: float
+    current_position: float
+    position_change: float
+    prediction: float
+    uncertainty: float = Field(..., description="Uncertainty of the prediction")
+    confidence: float
+    portfolio_summary: PortfolioSummaryResponse # Include portfolio summary
+    portfolio_performance: PortfolioPerformanceResponse # Include performance metrics
+    timestamp: str
 
 
 # API Endpoints
@@ -240,54 +282,43 @@ async def get_rankings(symbol: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/portfolio/action")
+@app.post("/portfolio/action", response_model=PortfolioActionResponse)
 async def get_portfolio_action(request: PortfolioActionRequest):
-    """Get recommended portfolio action using RL"""
-    global orchestrator, portfolio_managers
+    """Get recommended portfolio action using RL and update portfolio state"""
+    global orchestrator
     
     if orchestrator is None:
         raise HTTPException(status_code=400, detail="System not initialized")
     
+    if request.symbol not in orchestrator.symbols:
+        raise HTTPException(status_code=404, detail=f"Symbol {request.symbol} not found in initialized symbols.")
+
     try:
-        # Initialize portfolio manager if needed
-        if request.symbol not in portfolio_managers:
-            portfolio_managers[request.symbol] = PortfolioManager()
+        # Make trading decision via orchestrator
+        action_id, target_position, portfolio_summary = \
+            orchestrator.make_trading_decision(request.symbol, request.current_price)
         
-        manager = portfolio_managers[request.symbol]
-        
-        # Get current prediction
-        prediction = orchestrator.predict_ensemble(request.symbol, method='weighted_average')
-        
-        if 'error' in prediction:
-            raise HTTPException(status_code=500, detail=prediction['error'])
-        
-        # Get latest data for volatility and regime
-        status = orchestrator.get_system_status(request.symbol)
-        volatility = 0.02  # Default
-        regime = 0  # Default
-        
-        # Get action from RL agent
-        action, target_position = manager.get_action(
-            portfolio_value=request.portfolio_value,
-            position=request.current_position,
-            prediction=float(prediction['prediction']),
-            uncertainty=float(prediction['uncertainty']),
-            volatility=volatility,
-            regime=regime
-        )
-        
+        # Get portfolio performance and ensemble prediction for response
+        portfolio_performance = orchestrator.get_portfolio_performance(request.symbol)
+        ensemble_result = orchestrator.predict_ensemble(request.symbol, method='meta_learning')
+        prediction = ensemble_result.get('prediction', 0.0)
+        uncertainty = ensemble_result.get('uncertainty', 0.0)
+
         action_names = ['Strong Sell', 'Sell', 'Hold', 'Buy', 'Strong Buy']
         
         return {
             "status": "success",
             "symbol": request.symbol,
-            "action": action_names[action],
-            "action_id": int(action),
+            "action": action_names[action_id],
+            "action_id": int(action_id),
             "target_position": float(target_position),
-            "current_position": float(request.current_position),
-            "position_change": float(target_position - request.current_position),
-            "prediction": float(prediction['prediction']),
-            "confidence": 1.0 / (1.0 + float(prediction['uncertainty'])),
+            "current_position": float(portfolio_summary.get('current_position', 0.0)), # From updated summary
+            "position_change": float(target_position - portfolio_summary.get('current_position', 0.0)),
+            "prediction": float(prediction),
+            "uncertainty": float(uncertainty),
+            "confidence": 1.0 / (1.0 + float(uncertainty)),
+            "portfolio_summary": PortfolioSummaryResponse(**portfolio_summary),
+            "portfolio_performance": PortfolioPerformanceResponse(**portfolio_performance),
             "timestamp": datetime.now().isoformat()
         }
         
@@ -295,6 +326,44 @@ async def get_portfolio_action(request: PortfolioActionRequest):
         raise
     except Exception as e:
         logger.error(f"Portfolio action failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/portfolio/metrics/{symbol}", response_model=PortfolioPerformanceResponse)
+async def get_portfolio_metrics(symbol: str):
+    """Get current portfolio performance metrics for a symbol"""
+    global orchestrator
+
+    if orchestrator is None:
+        raise HTTPException(status_code=400, detail="System not initialized")
+
+    if symbol not in orchestrator.symbols:
+        raise HTTPException(status_code=404, detail=f"Symbol {symbol} not found in initialized symbols.")
+    
+    try:
+        metrics = orchestrator.get_portfolio_performance(symbol)
+        return PortfolioPerformanceResponse(**metrics)
+    except Exception as e:
+        logger.error(f"Failed to retrieve portfolio metrics for {symbol}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/portfolio/history/{symbol}", response_model=PortfolioHistoryResponse)
+async def get_portfolio_history(symbol: str):
+    """Get portfolio value history for a symbol"""
+    global orchestrator
+
+    if orchestrator is None:
+        raise HTTPException(status_code=400, detail="System not initialized")
+
+    if symbol not in orchestrator.symbols:
+        raise HTTPException(status_code=404, detail=f"Symbol {symbol} not found in initialized symbols.")
+    
+    try:
+        history_data = orchestrator.get_portfolio_history(symbol)
+        return PortfolioHistoryResponse(symbol=symbol, history=history_data)
+    except Exception as e:
+        logger.error(f"Failed to retrieve portfolio history for {symbol}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
