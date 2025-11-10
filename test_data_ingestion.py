@@ -335,9 +335,9 @@ def test_data_quality():
 
 def run_all_tests():
     """Run all data ingestion tests"""
-    print("\n" + "🚀"*35)
+    print("\n" + "="*70)
     print("  DATA INGESTION SERVICE - COMPREHENSIVE TEST SUITE")
-    print("🚀"*35)
+    print("="*70)
     
     tests = [
         ("Yahoo Finance - Single Symbol", test_yahoo_finance),

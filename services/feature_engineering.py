@@ -97,7 +97,7 @@ class FeatureEngineeringService:
             
             # Price position in day's range
             df['price_position'] = (df['close'] - df['low']) / (df['high'] - df['low'])
-            df['price_position'].fillna(0.5, inplace=True)
+            df['price_position'] = df['price_position'].fillna(0.5)
             
             logger.info(f"Added {len([c for c in df.columns if c not in ['open', 'high', 'low', 'close', 'volume', 'date', 'symbol']])} technical indicators")
             
@@ -185,7 +185,7 @@ class FeatureEngineeringService:
         
         # Prepare data
         X = df[regime_features].copy()
-        X = X.fillna(method='ffill').fillna(method='bfill').fillna(0)
+        X = X.ffill().bfill().fillna(0)
         
         # Standardize
         X_scaled = self.scaler.fit_transform(X)
@@ -198,7 +198,9 @@ class FeatureEngineeringService:
         
         # Map regimes to interpretable labels based on volatility
         regime_volatility = df.groupby('regime')['volatility_20'].mean()
-        regime_mapping = {old: new for new, old in enumerate(regime_volatility.argsort())}
+        # Sort regimes by volatility (low to high)
+        sorted_regimes = regime_volatility.sort_values().index
+        regime_mapping = {old: new for new, old in enumerate(sorted_regimes)}
         df['regime'] = df['regime'].map(regime_mapping)
         
         logger.info(f"Detected market regimes: {df['regime'].value_counts().to_dict()}")

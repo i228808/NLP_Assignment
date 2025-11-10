@@ -160,9 +160,12 @@ class DataIngestionService:
             
             # Parse dates
             try:
-                news_df['date'] = pd.to_datetime(news_df['date'])
+                news_df['date'] = pd.to_datetime(news_df['date'], format='mixed', utc=True)
             except:
-                news_df['date'] = datetime.now()
+                try:
+                    news_df['date'] = pd.to_datetime(news_df['date'])
+                except:
+                    news_df['date'] = datetime.now()
             
             logger.info(f"Fetched {len(news_df)} news articles for {symbol}")
             return news_df
@@ -233,13 +236,26 @@ class DataIngestionService:
         market_df['date'] = pd.to_datetime(market_df['date'])
         sentiment_df['date'] = pd.to_datetime(sentiment_df['date'])
         
+        # Remove timezone info to avoid merge conflicts
+        # Convert both to timezone-naive for consistent merging
+        if hasattr(market_df['date'].dtype, 'tz') and market_df['date'].dt.tz is not None:
+            market_df['date'] = market_df['date'].dt.tz_localize(None)
+        if hasattr(sentiment_df['date'].dtype, 'tz') and sentiment_df['date'].dt.tz is not None:
+            sentiment_df['date'] = sentiment_df['date'].dt.tz_localize(None)
+        
+        # Normalize to date only (remove time component) for better matching
+        market_df['date'] = pd.to_datetime(market_df['date'].dt.date)
+        sentiment_df['date'] = pd.to_datetime(sentiment_df['date'].dt.date)
+        
         # Merge on date
         merged = pd.merge(market_df, sentiment_df, on='date', how='left')
         
-        # Fill missing sentiment values
-        merged['sentiment_mean'].fillna(0.0, inplace=True)
-        merged['sentiment_std'].fillna(0.0, inplace=True)
-        merged['news_count'].fillna(0, inplace=True)
+        # Fill missing sentiment values (avoid FutureWarning)
+        merged = merged.fillna({
+            'sentiment_mean': 0.0,
+            'sentiment_std': 0.0,
+            'news_count': 0
+        })
         
         return merged
     
