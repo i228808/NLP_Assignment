@@ -2,6 +2,7 @@
 Main Orchestration Script
 Adaptive FinTech Forecasting System
 """
+import utils.session
 import argparse
 import numpy as np
 import pandas as pd
@@ -74,9 +75,11 @@ class AdaptiveForecaster:
         # Initialize the main ModelOrchestrator
         self.orchestrator = ModelOrchestrator(
             symbols=self.symbols,
+            settings_obj=settings, # Correctly placed
             horizon=settings.prediction_horizon,
             enable_drift_detection=True,
-            enable_meta_learning=True
+            enable_meta_learning=True,
+            model_save_dir="saved_models" # Explicitly pass the default value
         )
         
         # Evaluation
@@ -308,6 +311,19 @@ class AdaptiveForecaster:
         
         return result
     
+    def trade_multiple_assets(self, symbols: List[str]) -> Dict:
+        """
+        Initiates multi-asset trading via the ModelOrchestrator.
+        
+        Args:
+            symbols: List of stock symbols to trade.
+        
+        Returns:
+            Dictionary containing overall portfolio performance and individual trade results.
+        """
+        logger.info(f"Initiating multi-asset trading for symbols: {symbols}...")
+        return self.orchestrator.execute_multi_asset_trades(symbols)
+
     def run_backtest(self, symbol: str = None):
         """
         Run backtest using the ModelOrchestrator's portfolio manager.
@@ -398,7 +414,7 @@ def main():
     parser = argparse.ArgumentParser(description="Adaptive FinTech Forecasting System")
     parser.add_argument('--symbols', type=str, help='Comma-separated list of symbols')
     parser.add_argument('--mode', type=str, default='train', 
-                       choices=['train', 'predict', 'backtest', 'all'],
+                       choices=['train', 'predict', 'backtest', 'all', 'trade_multiple_assets'],
                        help='Operation mode')
     parser.add_argument('--days', type=int, default=365, help='Days of historical data')
     parser.add_argument('--horizon', type=int, default=5, help='Prediction horizon')
@@ -441,6 +457,12 @@ def main():
                 print(f"Portfolio Value: ${result['portfolio_summary'].get('current_value', 0.0):.2f}")
                 print(f"Total Return: {result['portfolio_performance'].get('total_return', 0.0):.2f}%")
 
+    if args.mode == 'trade_multiple_assets': # Added new mode for multi-asset trading
+        logger.info("\nExecuting multi-asset trades...")
+        trade_results = forecaster.trade_multiple_assets(symbols)
+        logger.info(f"Overall Portfolio Value: {trade_results.get('overall_portfolio_value', 0.0):.2f}")
+        logger.info(f"Overall Total Return: {trade_results.get('overall_performance_metrics', {}).get('overall_total_return', 0.0):.2f}%")
+
     if args.mode == 'backtest' or args.mode == 'all':
         for symbol in symbols:
             forecaster.run_backtest(symbol)
@@ -450,5 +472,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main() # Call main function
 

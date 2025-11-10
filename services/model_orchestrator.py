@@ -9,6 +9,7 @@ import logging
 from datetime import datetime
 from collections import defaultdict
 
+# from config import settings # Moved import - this line will be removed/commented out
 from services.data_pipeline import DataPipeline
 from services.drift_detection import ComprehensiveDriftDetectionSystem
 from services.meta_learning import MetaLearningOrchestrator
@@ -17,7 +18,10 @@ from models.gru_model import GRUForecaster
 from models.transformer_model import TransformerForecaster
 from models.prophet_model import ProphetForecaster
 from models.arima_garch_model import ARIMAGARCHForecaster
-from services.portfolio_manager import PortfolioManager # New import
+from services.portfolio_manager import PortfolioManager
+
+# Import settings here, but primarily pass it to the orchestrator for clarity
+from config import settings
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -35,6 +39,7 @@ class ModelOrchestrator:
     
     def __init__(self, 
                  symbols: List[str],
+                 settings_obj, # Moved to be a required parameter after symbols
                  horizon: int = 5,
                  enable_drift_detection: bool = True,
                  enable_meta_learning: bool = True,
@@ -44,6 +49,7 @@ class ModelOrchestrator:
         
         Args:
             symbols: List of stock/crypto symbols to forecast
+            settings_obj: The settings object from config.py (REQUIRED)
             horizon: Forecast horizon in days
             enable_drift_detection: Enable drift detection
             enable_meta_learning: Enable meta-learning for model selection
@@ -52,6 +58,8 @@ class ModelOrchestrator:
         self.symbols = symbols
         self.horizon = horizon
         self.model_save_dir = model_save_dir
+        self.settings = settings_obj # Directly assign, no fallback
+        logger.info(f"[DEBUG_ORCH_INIT] ModelOrchestrator initialized. self.settings: {self.settings}, lookback_days: {getattr(self.settings, 'lookback_days', 'N/A')}") # DEBUG
         
         # Create model save directory
         import os
@@ -70,11 +78,10 @@ class ModelOrchestrator:
         
         # Initialize Portfolio Manager
         # It will be initialized per symbol in a dict to allow multiple portfolios
-        from config import settings # Import settings here as it's a runtime dependency
         self.portfolio_managers: Dict[str, PortfolioManager] = {
             symbol: PortfolioManager(
-                initial_capital=settings.initial_capital,
-                transaction_cost=settings.transaction_cost,
+                initial_capital=self.settings.initial_capital, 
+                transaction_cost=self.settings.transaction_cost, 
             ) for symbol in symbols
         }
         logger.info(f"Initialized portfolio managers for {len(symbols)} symbols")
@@ -687,6 +694,118 @@ class ModelOrchestrator:
         rankings.sort(key=lambda x: x[1])
         return rankings
     
+    def _aggregate_portfolio_performance_metrics(self, symbols: List[str]) -> Dict:
+        """
+        Aggregates performance metrics from all individual portfolio managers.
+        (Placeholder for now, implementation to follow)
+        """
+        total_return = 0.0
+        total_volatility = 0.0
+        total_sharpe_ratio = 0.0
+        num_active_portfolios = 0
+
+        for symbol in symbols:
+            if symbol in self.portfolio_managers:
+                metrics = self.portfolio_managers[symbol].get_portfolio_performance_metrics()
+                if metrics:
+                    total_return += metrics.get('total_return', 0.0)
+                    total_volatility += metrics.get('volatility', 0.0)
+                    total_sharpe_ratio += metrics.get('sharpe_ratio', 0.0)
+                    num_active_portfolios += 1
+        
+        if num_active_portfolios > 0:
+            return {
+                'overall_total_return': total_return / num_active_portfolios,
+                'overall_volatility': total_volatility / num_active_portfolios,
+                'overall_sharpe_ratio': total_sharpe_ratio / num_active_portfolios,
+                'num_active_portfolios': num_active_portfolios
+            }
+        return {}
+
+    def execute_multi_asset_trades(self, symbols: List[str]) -> Dict:
+        """
+        Executes trading decisions across multiple assets based on next-day predictions.
+        
+        Args:
+            symbols: A list of symbols to trade.
+        
+        Returns:
+            A dictionary containing overall portfolio performance metrics and individual trade results.
+        """
+        all_trade_results = []
+        total_portfolio_value = 0.0
+        
+        logger.info(f"[DEBUG_MULTI_TRADE] Starting multi-asset trade execution for {len(symbols)} symbols.") # DEBUG
+
+        for symbol in symbols:
+            logger.info(f"[DEBUG_MULTI_TRADE] Processing symbol: {symbol}") # DEBUG
+            
+            try:
+                # 1. Fetch latest data
+                # Use get_inference_data to fetch and process latest data
+                logger.info(f"[DEBUG_MULTI_TRADE] Inside execute_multi_asset_trades. self.settings: {self.settings}, lookback_days: {getattr(self.settings, 'lookback_days', 'N/A')}") # DEBUG
+                df_latest = self.data_pipeline.get_inference_data(symbol, lookback_days=self.settings.lookback_days, end_date=datetime.now().strftime('%Y-%m-%d')) # Changed to self.settings
+
+                if df_latest.empty:
+                    logger.warning(f"[DEBUG_MULTI_TRADE] No data for {symbol}, skipping.") # DEBUG
+                    continue
+                
+                current_price = df_latest['close'].iloc[-1]
+                logger.info(f"[DEBUG_MULTI_TRADE] Fetched current price for {symbol}: {current_price:.2f}") # DEBUG
+
+                # 2. Get next-day prediction and market state
+                prediction_results = self.predict_ensemble(symbol, method='meta_learning', end_date=df_latest['date'].iloc[-1].strftime('%Y-%m-%d'))
+                logger.info(f"[DEBUG_MULTI_TRADE] Prediction results for {symbol}: {prediction_results}") # DEBUG
+                
+                if 'error' in prediction_results:
+                    logger.warning(f"[DEBUG_MULTI_TRADE] Prediction error for {symbol}: {prediction_results['error']}, skipping trade.") # DEBUG
+                    continue
+                    
+                next_day_prediction = prediction_results['prediction']
+                market_state = prediction_results['market_state']
+                uncertainty = prediction_results['uncertainty']
+                
+                # 3. Make trading decision using PortfolioManager
+                if symbol not in self.portfolio_managers:
+                    # Use self.settings for initial_capital and transaction_cost
+                    self.portfolio_managers[symbol] = PortfolioManager(
+                        initial_capital=self.settings.initial_capital, 
+                        transaction_cost=self.settings.transaction_cost)
+                    
+                action_id, target_position, portfolio_summary = self.make_trading_decision(
+                    symbol,
+                    current_price
+                )
+                logger.info(f"[DEBUG_MULTI_TRADE] Trade decision for {symbol}: Action ID {action_id}, Target Position {target_position:.2f}") # DEBUG
+
+                trade_info = {
+                    'symbol': symbol,
+                    'date': df_latest['date'].iloc[-1].strftime('%Y-%m-%d'),
+                    'current_price': current_price,
+                    'predicted_return': next_day_prediction,
+                    'action_id': action_id,
+                    'action_str': self.portfolio_managers[symbol].env.ACTION_SPACE[action_id],
+                    'target_position': target_position,
+                    'portfolio_value_after_trade': portfolio_summary['current_value']
+                }
+                all_trade_results.append(trade_info)
+                logger.info(f"Trade decision for {symbol}: {trade_info['action_str']} (Predicted Return: {next_day_prediction:.4f})")
+                
+                # Aggregate portfolio value
+                total_portfolio_value += portfolio_summary['current_value'] # Summing individual portfolio values
+                
+            except Exception as e:
+                logger.error(f"[DEBUG_MULTI_TRADE] Error during multi-asset trade for {symbol}: {e}") # DEBUG
+                
+        logger.info(f"[DEBUG_MULTI_TRADE] Multi-asset trade execution complete. Total portfolio value: {total_portfolio_value:.2f}") # DEBUG
+        # After processing all symbols, calculate overall performance metrics (this will require more logic in PortfolioManager)
+        # For now, we'll return aggregated value and individual trade results.
+        return {
+            'overall_portfolio_value': total_portfolio_value,
+            'all_trade_results': all_trade_results,
+            'overall_performance_metrics': self._aggregate_portfolio_performance_metrics(symbols) # New aggregation method
+        }
+
     def save_models(self, symbol: str):
         """Save all trained models to disk"""
         import joblib
@@ -837,7 +956,8 @@ if __name__ == "__main__":
         symbols=['AAPL'],
         horizon=5,
         enable_drift_detection=True,
-        enable_meta_learning=True
+        enable_meta_learning=True,
+        settings_obj=settings
     )
     
     # Train all models

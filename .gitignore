@@ -27,14 +27,12 @@ env/
 .venv
 
 # IDE
-.vscode/
 .idea/
 *.swp
 *.swo
 *~
 
 # Environment
-.env
 
 # Data
 data/
@@ -75,3 +73,5 @@ htmlcov/
 # Streamlit
 .streamlit/
 
+config.bat
+node_modules

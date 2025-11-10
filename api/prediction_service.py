@@ -13,6 +13,7 @@ import uvicorn
 from services.model_orchestrator import ModelOrchestrator
 from services.portfolio_manager import PortfolioManager
 import numpy as np
+from config import settings # Import settings
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -94,6 +95,34 @@ class PortfolioHistoryResponse(BaseModel):
     history: List[PortfolioHistoryEntry]
 
 
+class MultiAssetTradeResult(BaseModel):
+    symbol: str
+    date: str
+    current_price: float
+    predicted_return: float
+    action_id: int
+    action_str: str
+    target_position: float
+    portfolio_value_after_trade: float
+
+
+class OverallPortfolioPerformanceResponse(BaseModel):
+    overall_total_return: float = 0.0
+    overall_annualized_return: float = 0.0
+    overall_volatility: float = 0.0
+    overall_sharpe_ratio: float = 0.0
+    num_active_portfolios: int = 0
+
+
+class MultiAssetTradeResponse(BaseModel):
+    status: str
+    message: str
+    overall_portfolio_value: float
+    all_trade_results: List[MultiAssetTradeResult]
+    overall_performance_metrics: OverallPortfolioPerformanceResponse
+    timestamp: str
+
+
 class PortfolioActionResponse(BaseModel):
     status: str
     symbol: str
@@ -132,9 +161,11 @@ async def initialize(request: InitializeRequest):
         
         orchestrator = ModelOrchestrator(
             symbols=request.symbols,
+            settings_obj=settings, # Correctly placed
             horizon=request.horizon,
             enable_drift_detection=request.enable_drift_detection,
-            enable_meta_learning=request.enable_meta_learning
+            enable_meta_learning=request.enable_meta_learning,
+            model_save_dir="saved_models" # Explicitly pass the default value
         )
         
         return {
@@ -326,6 +357,34 @@ async def get_portfolio_action(request: PortfolioActionRequest):
         raise
     except Exception as e:
         logger.error(f"Portfolio action failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/portfolio/trade_multiple", response_model=MultiAssetTradeResponse)
+async def trade_multiple_assets():
+    """
+    Triggers multi-asset trading decisions across all initialized symbols.
+    """
+    global orchestrator
+
+    if orchestrator is None:
+        raise HTTPException(status_code=400, detail="System not initialized. Call /initialize first.")
+    
+    try:
+        logger.info("Initiating multi-asset trading...")
+        trade_results = orchestrator.execute_multi_asset_trades(orchestrator.symbols)
+        
+        return {
+            "status": "success",
+            "message": f"Multi-asset trading executed for {len(orchestrator.symbols)} symbols.",
+            "overall_portfolio_value": trade_results.get('overall_portfolio_value', 0.0),
+            "all_trade_results": trade_results.get('all_trade_results', []),
+            "overall_performance_metrics": OverallPortfolioPerformanceResponse(**trade_results.get('overall_performance_metrics', {})),
+            "timestamp": datetime.now().isoformat()
+        }
+
+    except Exception as e:
+        logger.error(f"Multi-asset trading failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

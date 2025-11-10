@@ -18,6 +18,7 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from services.model_orchestrator import ModelOrchestrator
 from services.data_ingestion import DataIngestionService
 from services.evaluation import ContinuousEvaluator
+from config import settings # Import settings
 
 # Page config
 st.set_page_config(
@@ -121,6 +122,12 @@ if 'simulation' not in st.session_state:
     }
 if 'last_mark_price' not in st.session_state:
     st.session_state.last_mark_price = {}
+if 'overall_portfolio_value' not in st.session_state:
+    st.session_state.overall_portfolio_value = 0.0
+if 'all_trade_results' not in st.session_state:
+    st.session_state.all_trade_results = []
+if 'overall_performance_metrics' not in st.session_state:
+    st.session_state.overall_performance_metrics = {}
 
 
 def create_candlestick_with_error_overlay(df, predictions_df=None):
@@ -405,6 +412,11 @@ def create_live_multi_model_chart(df, dates, preds_by_model, ensemble_series=Non
     """Candlestick with per-model/ensemble overlays, plus error and disagreement"""
     print(f"[DEBUG_CHART] create_live_multi_model_chart received - ensemble_series: {ensemble_series}, preds_by_model: {preds_by_model}") # DEBUG
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.05, row_heights=[0.7,0.3])
+    
+    # Combine actual dates from df with prediction dates to set x-axis range correctly
+    all_dates = pd.to_datetime(df['date']).tolist() + [pd.to_datetime(d) for d in dates]
+    all_dates = sorted(list(set(all_dates)))
+
     fig.add_trace(go.Candlestick(
         x=df['date'], open=df['open'], high=df['high'], low=df['low'], close=df['close'],
         name='Actual', increasing_line_color='#26a69a', decreasing_line_color='#ef5350'
@@ -479,7 +491,8 @@ def create_live_multi_model_chart(df, dates, preds_by_model, ensemble_series=Non
             spread = np.std(arr, axis=0)
             fig.add_trace(go.Scatter(x=dates[:min_len], y=spread, mode='lines', name='Model Disagreement', line=dict(color='#e74c3c', width=2)), row=2, col=1)
     fig.update_layout(template='plotly_dark', hovermode='x unified', height=500,
-                      margin=dict(t=20,b=20,l=20,r=20))
+                      margin=dict(t=20,b=20,l=20,r=20),
+                      xaxis=dict(range=[all_dates[0], all_dates[-1]])) # Set x-axis range dynamically
     fig.update_yaxes(title_text="Price", row=1, col=1, fixedrange=False) # Ensure y-axis scales dynamically
     fig.update_yaxes(title_text="Error/Disagreement", row=2, col=1)
     return fig
@@ -507,6 +520,7 @@ with st.sidebar:
                 top_symbols = load_top_universe()
                 st.session_state.orchestrator = ModelOrchestrator(
                     symbols=top_symbols,
+                    settings_obj=settings, # Pass the settings object
                     horizon=horizon,
                     enable_drift_detection=True,
                     enable_meta_learning=True
@@ -533,6 +547,7 @@ with st.sidebar:
             try:
                 st.session_state.orchestrator = ModelOrchestrator(
                     symbols=symbols,
+                    settings_obj=settings, # Pass the settings object
                     horizon=horizon,
                     enable_drift_detection=True,
                     enable_meta_learning=True
@@ -903,11 +918,138 @@ else:
     with tab3:
         st.header("Portfolio Performance")
         
-        # Select symbol for portfolio view
-        portfolio_symbol = st.selectbox("Select Symbol", symbols, key="portfolio_symbol")
+        if st.session_state.orchestrator:
+            symbols_in_orchestrator = st.session_state.orchestrator.symbols
+            
+            st.subheader("🌐 Overall Portfolio Metrics")
 
-        if st.session_state.orchestrator and portfolio_symbol:
-            # Portfolio metrics
+            # Button to execute multi-asset trades
+            if st.button("🚀 Execute Multi-Asset Trades (All Symbols)", type="primary"):
+                with st.spinner("Executing trades across all assets..."):
+                    try:
+                        multi_asset_trade_results = st.session_state.orchestrator.execute_multi_asset_trades(symbols_in_orchestrator)
+                        st.session_state.overall_portfolio_value = multi_asset_trade_results.get('overall_portfolio_value', 0.0)
+                        st.session_state.all_trade_results = multi_asset_trade_results.get('all_trade_results', [])
+                        st.session_state.overall_performance_metrics = multi_asset_trade_results.get('overall_performance_metrics', {})
+                        st.success("Multi-asset trades executed successfully!")
+                    except Exception as e:
+                        st.error(f"Error executing multi-asset trades: {e}")
+
+            # Display overall portfolio value (sum of individual portfolio values)
+            overall_value = sum(st.session_state.orchestrator.portfolio_managers[s].get_portfolio_summary().get('current_value', 0.0)
+                                for s in symbols_in_orchestrator if s in st.session_state.orchestrator.portfolio_managers)
+            st.session_state.overall_portfolio_value = overall_value
+
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.markdown(f"""
+                <div class='metric-card'>
+                    <h3>Overall Portfolio Value</h3>
+                    <h2>${st.session_state.overall_portfolio_value:,.2f}</h2>
+                </div>
+                """, unsafe_allow_html=True)
+            
+            overall_metrics = st.session_state.overall_performance_metrics # From the last multi-asset trade execution
+            if not overall_metrics:
+                overall_metrics = st.session_state.orchestrator._aggregate_portfolio_performance_metrics(symbols_in_orchestrator)
+            
+            with col2:
+                overall_return = overall_metrics.get('overall_total_return', 0.0)
+                color = "#00ff00" if overall_return >= 0 else "#ff0000"
+                st.markdown(f"""
+                <div class='metric-card'>
+                    <h3>Overall Total Return</h3>
+                    <h2 style='color: {color};'>{overall_return:+.2f}%</h2>
+                </div>
+                """, unsafe_allow_html=True)
+            with col3:
+                overall_sharpe = overall_metrics.get('overall_sharpe_ratio', 0.0)
+                st.markdown(f"""
+                <div class='metric-card'>
+                    <h3>Overall Sharpe Ratio</h3>
+                    <h2>{overall_sharpe:.2f}</h2>
+                </div>
+                """, unsafe_allow_html=True)
+
+            st.subheader("📊 Overall Portfolio History")
+            # Need to aggregate history from all individual portfolio managers
+            overall_history_data = []
+            for symbol in symbols_in_orchestrator:
+                if symbol in st.session_state.orchestrator.portfolio_managers:
+                    hist = st.session_state.orchestrator.get_portfolio_history(symbol)
+                    # Add symbol to each entry for identification if needed for complex analysis
+                    for entry in hist:
+                        overall_history_data.append({'timestamp': entry['timestamp'], 'portfolio_value': entry['portfolio_value'], 'symbol': symbol})
+            
+            if overall_history_data:
+                # For overall portfolio history, sum values by timestamp
+                df_overall_history = pd.DataFrame(overall_history_data)
+                df_overall_history['timestamp'] = pd.to_datetime(df_overall_history['timestamp'])
+                df_overall_history = df_overall_history.groupby('timestamp')['portfolio_value'].sum().reset_index()
+                df_overall_history = df_overall_history.sort_values('timestamp')
+
+                fig_overall_history = go.Figure()
+                fig_overall_history.add_trace(go.Scatter(
+                    x=df_overall_history['timestamp'],
+                    y=df_overall_history['portfolio_value'],
+                    mode='lines',
+                    name='Overall Portfolio Value',
+                    line=dict(color='#2ecc71', width=3),
+                    fill='tozeroy',
+                    fillcolor='rgba(46, 204, 113, 0.2)'
+                ))
+                fig_overall_history.update_layout(
+                    title='Overall Portfolio Value Over Time',
+                    xaxis_title='Time',
+                    yaxis_title='Value ($)',
+                    template='plotly_dark',
+                    height=400
+                )
+                st.plotly_chart(fig_overall_history, use_container_width=True)
+            else:
+                st.info("No overall portfolio history to display yet. Execute trades.")
+
+            st.subheader("📊 Current Holdings")
+            all_positions = []
+            for symbol in symbols_in_orchestrator:
+                if symbol in st.session_state.orchestrator.portfolio_managers:
+                    summary = st.session_state.orchestrator.portfolio_managers[symbol].get_portfolio_summary()
+                    if summary.get('current_position', 0.0) != 0:
+                        all_positions.append({
+                            'Symbol': symbol,
+                            'Position': summary.get('current_position', 0.0),
+                            'Current Value': summary.get('current_value', 0.0)
+                        })
+            if all_positions:
+                positions_df = pd.DataFrame(all_positions)
+                st.dataframe(positions_df, use_container_width=True)
+            else:
+                st.info("No current holdings across all portfolios.")
+
+            st.subheader("📝 Consolidated Trade History")
+            # Need to get trade history from all individual portfolio managers and consolidate
+            consolidated_trade_history = []
+            for symbol in symbols_in_orchestrator:
+                if symbol in st.session_state.orchestrator.portfolio_managers:
+                    # Assuming trade_history is accessible via env or a dedicated method
+                    # For now, we'll try to get it from the environment if available
+                    if hasattr(st.session_state.orchestrator.portfolio_managers[symbol].env, 'trade_history'):
+                        for trade in st.session_state.orchestrator.portfolio_managers[symbol].env.trade_history:
+                            consolidated_trade_history.append({**trade, 'Symbol': symbol}) # Add symbol for clarity
+            
+            if consolidated_trade_history:
+                trades_df = pd.DataFrame(consolidated_trade_history)
+                trades_df['timestamp'] = pd.to_datetime(trades_df['timestamp'])
+                trades_df = trades_df.sort_values('timestamp', ascending=False).reset_index(drop=True)
+                st.dataframe(trades_df, use_container_width=True)
+            else:
+                st.info("No consolidated trade history yet.")
+
+            st.subheader("Individual Portfolio Performance")
+            # Select symbol for individual portfolio view
+            portfolio_symbol = st.selectbox("Select Symbol for Individual View", symbols_in_orchestrator, key="portfolio_symbol_individual")
+
+            # The existing individual portfolio display logic will go here, using portfolio_symbol_individual
             portfolio_metrics = st.session_state.orchestrator.get_portfolio_performance(portfolio_symbol)
             portfolio_summary = st.session_state.orchestrator.portfolio_managers[portfolio_symbol].get_portfolio_summary()
             
@@ -951,15 +1093,15 @@ else:
                 """, unsafe_allow_html=True)
 
             # Portfolio history chart
-            portfolio_history = st.session_state.orchestrator.get_portfolio_history(portfolio_symbol)
-            if len(portfolio_history) > 1:
-                df_history = pd.DataFrame(portfolio_history)
-                df_history['timestamp'] = pd.to_datetime(df_history['timestamp'])
+            portfolio_history_individual = st.session_state.orchestrator.get_portfolio_history(portfolio_symbol)
+            if len(portfolio_history_individual) > 1:
+                df_history_individual = pd.DataFrame(portfolio_history_individual)
+                df_history_individual['timestamp'] = pd.to_datetime(df_history_individual['timestamp'])
                 
-                fig = go.Figure()
-                fig.add_trace(go.Scatter(
-                    x=df_history['timestamp'],
-                    y=df_history['portfolio_value'],
+                fig_individual = go.Figure()
+                fig_individual.add_trace(go.Scatter(
+                    x=df_history_individual['timestamp'],
+                    y=df_history_individual['portfolio_value'],
                     mode='lines',
                     name='Portfolio Value',
                     line=dict(color='#2ecc71', width=3),
@@ -967,36 +1109,36 @@ else:
                     fillcolor='rgba(46, 204, 113, 0.2)'
                 ))
                 
-                fig.update_layout(
-                    title='Portfolio Value Over Time',
+                fig_individual.update_layout(
+                    title=f'Portfolio Value Over Time for {portfolio_symbol}',
                     xaxis_title='Time',
                     yaxis_title='Value ($)',
                     template='plotly_dark',
                     height=400
                 )
-                
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig_individual, use_container_width=True)
             
-            # Current positions
-            st.subheader("📊 Current Positions")
-            current_positions_data = st.session_state.orchestrator.portfolio_managers[portfolio_symbol].get_portfolio_summary().get('current_position', 0.0)
-            if current_positions_data is not None:
-                positions_df = pd.DataFrame({
+            # Current positions (individual)
+            st.subheader(f"📊 Current Positions for {portfolio_symbol}")
+            current_position_individual = st.session_state.orchestrator.portfolio_managers[portfolio_symbol].get_portfolio_summary().get('current_position', 0.0)
+            if current_position_individual != 0:
+                positions_df_individual = pd.DataFrame({
                     'Symbol': [portfolio_symbol],
-                    'Position': [current_positions_data]
+                    'Position': [current_position_individual]
                 })
-                st.dataframe(positions_df, use_container_width=True)
+                st.dataframe(positions_df_individual, use_container_width=True)
             else:
-                st.info("No open positions")
+                st.info("No open positions for this symbol.")
             
-            # Trade history
-            st.subheader("📝 Trade History")
-            trade_history_data = st.session_state.orchestrator.portfolio_managers[portfolio_symbol].env.trade_history # Assuming trade_history is directly accessible for now
-            if trade_history_data:
-                trades_df = pd.DataFrame(trade_history_data)
-                st.dataframe(trades_df, use_container_width=True)
+            # Trade history (individual)
+            st.subheader(f"📝 Trade History for {portfolio_symbol}")
+            trade_history_individual = st.session_state.orchestrator.portfolio_managers[portfolio_symbol].env.trade_history
+            if trade_history_individual:
+                trades_df_individual = pd.DataFrame(trade_history_individual)
+                st.dataframe(trades_df_individual, use_container_width=True)
             else:
-                st.info("No trades yet")
+                st.info("No trades yet for this symbol.")
+
         else:
             st.info("Initialize the system and train models to view portfolio performance.")
     
