@@ -1,15 +1,18 @@
 """
-RL-Based Portfolio Management Service
-Uses Proximal Policy Optimization (PPO) for trading decisions
+Portfolio Management with Reinforcement Learning
+Uses PPO (Proximal Policy Optimization) for continuous learning
 """
 import numpy as np
-import gymnasium as gym
-from gymnasium import spaces
+import pandas as pd
 from typing import Dict, List, Tuple, Optional
 import logging
+from datetime import datetime
+from collections import deque
+import gymnasium as gym
+from gymnasium import spaces
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import DummyVecEnv
-from collections import deque
+import torch
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -17,437 +20,434 @@ logger = logging.getLogger(__name__)
 
 class TradingEnvironment(gym.Env):
     """
-    Trading environment for RL agent
+    Custom Trading Environment for RL
+    
+    State Space:
+    - Portfolio value (normalized)
+    - Current position (-1 to 1, short to long)
+    - Price prediction (normalized)
+    - Prediction uncertainty
+    - Current volatility
+    - Market regime (one-hot)
+    
+    Action Space:
+    - 0: Strong Sell (-1.0)
+    - 1: Sell (-0.5)
+    - 2: Hold (0.0)
+    - 3: Buy (0.5)
+    - 4: Strong Buy (1.0)
     """
     
     def __init__(self, 
-                 prices: np.ndarray,
-                 predictions: np.ndarray,
-                 prediction_confidence: np.ndarray,
-                 features: np.ndarray,
                  initial_capital: float = 10000.0,
                  transaction_cost: float = 0.001,
                  max_position: float = 1.0):
-        """
-        Initialize trading environment
+        super().__init__()
         
-        Args:
-            prices: Historical prices
-            predictions: Price predictions
-            prediction_confidence: Confidence scores
-            features: Additional features (volatility, regime, etc.)
-            initial_capital: Starting capital
-            transaction_cost: Transaction cost as fraction
-            max_position: Maximum position size (1.0 = 100% of capital)
-        """
-        super(TradingEnvironment, self).__init__()
-        
-        self.prices = prices
-        self.predictions = predictions
-        self.prediction_confidence = prediction_confidence
-        self.features = features
         self.initial_capital = initial_capital
         self.transaction_cost = transaction_cost
         self.max_position = max_position
         
-        # State: [capital, position, price, prediction, confidence, volatility, ...]
-        state_dim = 3 + features.shape[1]  # capital, position, price + features
+        # Action space: 5 discrete actions
+        self.action_space = spaces.Discrete(5)
         
+        # State space: [portfolio_value, position, prediction, uncertainty, 
+        #                volatility, regime_0, regime_1, regime_2]
         self.observation_space = spaces.Box(
             low=-np.inf, 
             high=np.inf, 
-            shape=(state_dim,), 
+            shape=(8,), 
             dtype=np.float32
         )
         
-        # Action: continuous [-1, 1] where -1=sell all, 0=hold, 1=buy all
-        self.action_space = spaces.Box(
-            low=-1.0, 
-            high=1.0, 
-            shape=(1,), 
-            dtype=np.float32
-        )
+        # Episode data
+        self.prices = None
+        self.predictions = None
+        self.uncertainties = None
+        self.volatilities = None
+        self.regimes = None
         
+        # State variables
         self.reset()
     
+    def set_data(self, 
+                 prices: np.ndarray,
+                 predictions: np.ndarray,
+                 uncertainties: np.ndarray,
+                 volatilities: np.ndarray,
+                 regimes: np.ndarray):
+        """Set episode data"""
+        self.prices = prices
+        self.predictions = predictions
+        self.uncertainties = uncertainties
+        self.volatilities = volatilities
+        self.regimes = regimes
+        self.max_steps = len(prices) - 1
+    
     def reset(self, seed=None, options=None):
-        """Reset environment"""
+        """Reset environment to initial state"""
         super().reset(seed=seed)
         
-        self.current_step = 0
         self.capital = self.initial_capital
-        self.position = 0.0  # Number of shares
+        self.position = 0.0  # Current position size (-1 to 1)
+        self.current_step = 0
         self.portfolio_value = self.initial_capital
-        
         self.trade_history = []
-        self.portfolio_history = [self.initial_capital]
         
         return self._get_observation(), {}
     
     def _get_observation(self) -> np.ndarray:
-        """Get current observation"""
+        """Get current state observation"""
+        if self.prices is None or self.current_step >= len(self.prices):
+            return np.zeros(8, dtype=np.float32)
         
-        if self.current_step >= len(self.prices):
-            self.current_step = len(self.prices) - 1
+        # Normalize portfolio value
+        portfolio_norm = self.portfolio_value / self.initial_capital
         
-        price = self.prices[self.current_step]
+        # Current position
+        position = self.position
         
-        # Normalize features
-        capital_norm = self.capital / self.initial_capital
-        position_norm = self.position * price / self.initial_capital if self.initial_capital > 0 else 0
-        price_norm = price / self.prices[0] if self.prices[0] > 0 else 1.0
+        # Prediction (normalized by current price)
+        prediction = self.predictions[self.current_step] if self.predictions is not None else 0.0
+        
+        # Uncertainty
+        uncertainty = self.uncertainties[self.current_step] if self.uncertainties is not None else 0.0
+        
+        # Volatility
+        volatility = self.volatilities[self.current_step] if self.volatilities is not None else 0.0
+        
+        # Market regime (one-hot encoding)
+        regime = self.regimes[self.current_step] if self.regimes is not None else 0
+        regime_one_hot = np.zeros(3)
+        if 0 <= regime < 3:
+            regime_one_hot[int(regime)] = 1.0
         
         obs = np.array([
-            capital_norm,
-            position_norm,
-            price_norm,
-            *self.features[self.current_step]
+            portfolio_norm,
+            position,
+            prediction,
+            uncertainty,
+            volatility,
+            regime_one_hot[0],
+            regime_one_hot[1],
+            regime_one_hot[2]
         ], dtype=np.float32)
         
         return obs
     
-    def step(self, action: np.ndarray):
-        """Execute one step"""
+    def step(self, action: int) -> Tuple[np.ndarray, float, bool, bool, Dict]:
+        """Execute one step in the environment"""
+        if self.prices is None:
+            return self._get_observation(), 0.0, True, False, {}
         
-        action = float(action[0])
+        # Map action to position change
+        action_map = {0: -1.0, 1: -0.5, 2: 0.0, 3: 0.5, 4: 1.0}
+        target_position = action_map[action]
+        
+        # Calculate position change
+        position_change = target_position - self.position
+        
+        # Current and next price
         current_price = self.prices[self.current_step]
+        next_step = min(self.current_step + 1, len(self.prices) - 1)
+        next_price = self.prices[next_step]
         
-        # Execute trade
-        reward = self._execute_trade(action, current_price)
+        # Calculate transaction cost
+        transaction_cost = abs(position_change) * current_price * self.transaction_cost
+        
+        # Update position
+        old_position = self.position
+        self.position = target_position
+        
+        # Calculate return
+        price_return = (next_price - current_price) / current_price
+        position_return = old_position * price_return
+        
+        # Update portfolio value
+        old_portfolio = self.portfolio_value
+        self.portfolio_value = self.portfolio_value * (1 + position_return) - transaction_cost
+        
+        # Calculate reward (risk-adjusted return)
+        reward = self._calculate_reward(position_return, transaction_cost)
+        
+        # Record trade
+        self.trade_history.append({
+            'step': self.current_step,
+            'action': action,
+            'position': self.position,
+            'price': current_price,
+            'portfolio_value': self.portfolio_value,
+            'reward': reward
+        })
         
         # Move to next step
         self.current_step += 1
+        done = self.current_step >= self.max_steps
         
-        # Check if done
-        done = self.current_step >= len(self.prices) - 1
-        
-        # Update portfolio value
-        self.portfolio_value = self.capital + self.position * current_price
-        self.portfolio_history.append(self.portfolio_value)
-        
-        # Get next observation
-        obs = self._get_observation()
-        
-        return obs, reward, done, False, {}
+        return self._get_observation(), reward, done, False, {}
     
-    def _execute_trade(self, action: float, price: float) -> float:
+    def _calculate_reward(self, position_return: float, transaction_cost: float) -> float:
         """
-        Execute trade and calculate reward
+        Calculate reward with risk adjustment
         
-        Args:
-            action: Trading action [-1, 1]
-            price: Current price
-            
-        Returns:
-            Reward value
+        Reward components:
+        1. Return on position
+        2. Penalty for transaction costs
+        3. Penalty for excessive risk (volatility)
         """
+        # Base reward from return
+        reward = position_return * 100  # Scale up
         
-        prev_portfolio_value = self.capital + self.position * price
+        # Penalty for transaction cost
+        reward -= transaction_cost * 10
         
-        # Calculate desired position change
-        max_shares = (self.capital / price) if price > 0 else 0
-        desired_position_change = action * max_shares * self.max_position
+        # Risk penalty (penalize high volatility positions)
+        if self.volatilities is not None and self.current_step < len(self.volatilities):
+            volatility = self.volatilities[self.current_step]
+            risk_penalty = abs(self.position) * volatility * 0.5
+            reward -= risk_penalty
         
-        # Execute trade
-        if desired_position_change > 0:  # Buy
-            shares_to_buy = min(desired_position_change, max_shares)
-            cost = shares_to_buy * price * (1 + self.transaction_cost)
-            
-            if cost <= self.capital:
-                self.position += shares_to_buy
-                self.capital -= cost
-                
-                self.trade_history.append({
-                    'step': self.current_step,
-                    'action': 'buy',
-                    'shares': shares_to_buy,
-                    'price': price
-                })
-        
-        elif desired_position_change < 0:  # Sell
-            shares_to_sell = min(-desired_position_change, self.position)
-            revenue = shares_to_sell * price * (1 - self.transaction_cost)
-            
-            if shares_to_sell > 0:
-                self.position -= shares_to_sell
-                self.capital += revenue
-                
-                self.trade_history.append({
-                    'step': self.current_step,
-                    'action': 'sell',
-                    'shares': shares_to_sell,
-                    'price': price
-                })
-        
-        # Calculate reward (change in portfolio value)
-        new_portfolio_value = self.capital + self.position * price
-        reward = (new_portfolio_value - prev_portfolio_value) / prev_portfolio_value
-        
-        # Risk-adjusted reward (Sharpe ratio component)
-        if len(self.portfolio_history) > 1:
-            returns = np.diff(self.portfolio_history) / self.portfolio_history[:-1]
-            if len(returns) > 10:
-                sharpe = np.mean(returns) / (np.std(returns) + 1e-8)
-                reward += 0.1 * sharpe  # Add Sharpe ratio bonus
+        # Bonus for using predictions well
+        if self.predictions is not None and self.current_step < len(self.predictions):
+            prediction = self.predictions[self.current_step]
+            if (prediction > 0 and self.position > 0) or (prediction < 0 and self.position < 0):
+                reward += 0.1  # Small bonus for alignment
         
         return reward
+    
+    def render(self, mode='human'):
+        """Render environment state"""
+        if self.current_step == 0:
+            return
+        
+        print(f"Step: {self.current_step}/{self.max_steps}")
+        print(f"Portfolio Value: ${self.portfolio_value:.2f}")
+        print(f"Position: {self.position:.2f}")
+        print(f"Total Return: {(self.portfolio_value/self.initial_capital - 1)*100:.2f}%")
 
 
-class RLPortfolioManager:
+class PortfolioManager:
     """
-    RL-based portfolio manager using PPO
+    RL-based Portfolio Manager
+    Uses PPO for continuous learning and trading
     """
     
     def __init__(self,
                  initial_capital: float = 10000.0,
                  transaction_cost: float = 0.001,
-                 max_position: float = 0.3,
-                 learning_rate: float = 0.0003):
+                 model_path: Optional[str] = None):
         """
-        Initialize RL portfolio manager
+        Initialize Portfolio Manager
         
         Args:
             initial_capital: Starting capital
-            transaction_cost: Transaction cost
-            max_position: Maximum position size
-            learning_rate: PPO learning rate
+            transaction_cost: Transaction cost as fraction (0.001 = 0.1%)
+            model_path: Path to load pre-trained model
         """
         self.initial_capital = initial_capital
         self.transaction_cost = transaction_cost
-        self.max_position = max_position
-        self.learning_rate = learning_rate
+        self.model_path = model_path
         
-        self.agent = None
-        self.env = None
-        self.training_history = []
-        
-    def create_environment(self,
-                          prices: np.ndarray,
-                          predictions: np.ndarray,
-                          confidence: np.ndarray,
-                          features: np.ndarray):
-        """Create trading environment"""
-        
+        # Create environment
         self.env = TradingEnvironment(
-            prices=prices,
-            predictions=predictions,
-            prediction_confidence=confidence,
-            features=features,
-            initial_capital=self.initial_capital,
-            transaction_cost=self.transaction_cost,
-            max_position=self.max_position
+            initial_capital=initial_capital,
+            transaction_cost=transaction_cost
         )
         
-        return self.env
+        # Create PPO agent
+        if model_path and torch.cuda.is_available():
+            try:
+                self.agent = PPO.load(model_path, env=self.env)
+                logger.info(f"Loaded pre-trained model from {model_path}")
+            except:
+                self.agent = self._create_agent()
+                logger.info("Created new PPO agent (GPU)")
+        else:
+            self.agent = self._create_agent()
+            logger.info("Created new PPO agent")
+        
+        # Portfolio state
+        self.portfolio_history = []
+        self.trade_history = []
+        self.current_position = 0.0
+    
+    def _create_agent(self) -> PPO:
+        """Create new PPO agent"""
+        return PPO(
+            "MlpPolicy",
+            self.env,
+            learning_rate=3e-4,
+            n_steps=2048,
+            batch_size=64,
+            n_epochs=10,
+            gamma=0.99,
+            gae_lambda=0.95,
+            clip_range=0.2,
+            verbose=0,
+            device='auto'  # Use GPU if available
+        )
     
     def train(self,
-              prices: np.ndarray,
-              predictions: np.ndarray,
-              confidence: np.ndarray,
-              features: np.ndarray,
-              timesteps: int = 10000) -> Dict:
+             prices: np.ndarray,
+             predictions: np.ndarray,
+             uncertainties: np.ndarray,
+             volatilities: np.ndarray,
+             regimes: np.ndarray,
+             total_timesteps: int = 10000) -> Dict:
         """
-        Train RL agent
+        Train the RL agent
         
         Args:
             prices: Historical prices
-            predictions: Price predictions
-            confidence: Prediction confidence
-            features: Additional features
-            timesteps: Number of training timesteps
+            predictions: Model predictions
+            uncertainties: Prediction uncertainties
+            volatilities: Volatilities
+            regimes: Market regimes
+            total_timesteps: Training timesteps
             
         Returns:
-            Training statistics
+            Training results
         """
+        logger.info(f"Training PPO agent for {total_timesteps} timesteps...")
         
-        # Create environment
-        env = self.create_environment(prices, predictions, confidence, features)
-        vec_env = DummyVecEnv([lambda: env])
-        
-        # Create or use existing agent
-        if self.agent is None:
-            self.agent = PPO(
-                "MlpPolicy",
-                vec_env,
-                learning_rate=self.learning_rate,
-                n_steps=2048,
-                batch_size=64,
-                n_epochs=10,
-                gamma=0.99,
-                gae_lambda=0.95,
-                clip_range=0.2,
-                verbose=1
-            )
+        # Set environment data
+        self.env.set_data(prices, predictions, uncertainties, volatilities, regimes)
         
         # Train
-        logger.info(f"Training RL agent for {timesteps} timesteps...")
-        self.agent.learn(total_timesteps=timesteps, reset_num_timesteps=False)
+        self.agent.learn(total_timesteps=total_timesteps, reset_num_timesteps=False)
         
         # Evaluate
-        eval_results = self.evaluate(prices, predictions, confidence, features)
+        results = self.evaluate(prices, predictions, uncertainties, volatilities, regimes)
         
-        self.training_history.append({
-            'timesteps': timesteps,
-            'final_portfolio_value': eval_results['final_portfolio_value'],
-            'total_return': eval_results['total_return']
-        })
+        logger.info(f"Training complete. Final return: {results['total_return']:.2f}%")
         
-        logger.info(f"Training complete. Final portfolio value: ${eval_results['final_portfolio_value']:.2f}")
-        
-        return eval_results
-    
-    def predict_action(self, observation: np.ndarray) -> float:
-        """
-        Predict trading action for given observation
-        
-        Args:
-            observation: Current state observation
-            
-        Returns:
-            Trading action
-        """
-        if self.agent is None:
-            logger.warning("Agent not trained yet")
-            return 0.0  # Hold
-        
-        action, _ = self.agent.predict(observation, deterministic=True)
-        return float(action[0])
+        return results
     
     def evaluate(self,
-                 prices: np.ndarray,
-                 predictions: np.ndarray,
-                 confidence: np.ndarray,
-                 features: np.ndarray) -> Dict:
-        """
-        Evaluate agent performance
+                prices: np.ndarray,
+                predictions: np.ndarray,
+                uncertainties: np.ndarray,
+                volatilities: np.ndarray,
+                regimes: np.ndarray) -> Dict:
+        """Evaluate agent performance"""
+        self.env.set_data(prices, predictions, uncertainties, volatilities, regimes)
         
-        Args:
-            prices: Historical prices
-            predictions: Price predictions
-            confidence: Prediction confidence
-            features: Additional features
-            
-        Returns:
-            Evaluation metrics
-        """
-        
-        if self.agent is None:
-            logger.warning("Agent not trained yet")
-            return {}
-        
-        # Create environment
-        env = self.create_environment(prices, predictions, confidence, features)
-        
-        # Run episode
-        obs, _ = env.reset()
+        obs, _ = self.env.reset()
         done = False
+        total_reward = 0.0
         
         while not done:
             action, _ = self.agent.predict(obs, deterministic=True)
-            obs, reward, done, truncated, info = env.step(action)
-            done = done or truncated
+            obs, reward, done, _, _ = self.env.step(action)
+            total_reward += reward
         
-        # Calculate metrics
-        portfolio_history = np.array(env.portfolio_history)
-        returns = np.diff(portfolio_history) / portfolio_history[:-1]
-        
-        total_return = (portfolio_history[-1] - portfolio_history[0]) / portfolio_history[0] * 100
-        
-        sharpe_ratio = np.mean(returns) / (np.std(returns) + 1e-8) * np.sqrt(252)  # Annualized
-        
-        # Max drawdown
-        cumulative = np.maximum.accumulate(portfolio_history)
-        drawdowns = (portfolio_history - cumulative) / cumulative
-        max_drawdown = np.min(drawdowns) * 100
-        
-        # Win rate
-        winning_trades = sum(1 for t in env.trade_history if t.get('profit', 0) > 0)
-        win_rate = (winning_trades / len(env.trade_history) * 100) if env.trade_history else 0
+        final_value = self.env.portfolio_value
+        total_return = (final_value / self.initial_capital - 1) * 100
         
         return {
-            'final_portfolio_value': portfolio_history[-1],
+            'final_portfolio_value': final_value,
             'total_return': total_return,
-            'sharpe_ratio': sharpe_ratio,
-            'max_drawdown': max_drawdown,
-            'win_rate': win_rate,
-            'num_trades': len(env.trade_history),
-            'portfolio_history': portfolio_history.tolist()
+            'total_reward': total_reward,
+            'num_trades': len(self.env.trade_history),
+            'trade_history': self.env.trade_history
         }
     
-    def backtest(self,
-                 prices: np.ndarray,
-                 predictions: np.ndarray,
-                 confidence: np.ndarray,
-                 features: np.ndarray) -> Dict:
+    def get_action(self,
+                  portfolio_value: float,
+                  position: float,
+                  prediction: float,
+                  uncertainty: float,
+                  volatility: float,
+                  regime: int) -> Tuple[int, float]:
         """
-        Backtest trading strategy
+        Get trading action for current state
         
-        Args:
-            prices: Historical prices
-            predictions: Price predictions
-            confidence: Prediction confidence
-            features: Additional features
-            
         Returns:
-            Backtest results
+            (action_id, target_position)
         """
-        return self.evaluate(prices, predictions, confidence, features)
+        # Create observation
+        portfolio_norm = portfolio_value / self.initial_capital
+        regime_one_hot = np.zeros(3)
+        if 0 <= regime < 3:
+            regime_one_hot[int(regime)] = 1.0
+        
+        obs = np.array([
+            portfolio_norm,
+            position,
+            prediction,
+            uncertainty,
+            volatility,
+            regime_one_hot[0],
+            regime_one_hot[1],
+            regime_one_hot[2]
+        ], dtype=np.float32)
+        
+        # Get action from agent
+        action, _ = self.agent.predict(obs, deterministic=True)
+        
+        # Map to position
+        action_map = {0: -1.0, 1: -0.5, 2: 0.0, 3: 0.5, 4: 1.0}
+        target_position = action_map[int(action)]
+        
+        return int(action), target_position
     
     def save(self, path: str):
-        """Save agent"""
-        if self.agent:
-            self.agent.save(path)
-            logger.info(f"Agent saved to {path}")
+        """Save trained agent"""
+        self.agent.save(path)
+        logger.info(f"Saved agent to {path}")
     
-    def load(self, path: str):
-        """Load agent"""
-        try:
-            self.agent = PPO.load(path)
-            logger.info(f"Agent loaded from {path}")
-        except Exception as e:
-            logger.error(f"Error loading agent: {e}")
-
-
-class PortfolioAnalytics:
-    """Analytics for portfolio performance"""
-    
-    @staticmethod
-    def calculate_metrics(portfolio_history: np.ndarray, 
-                         initial_capital: float) -> Dict:
-        """Calculate comprehensive portfolio metrics"""
-        
-        if len(portfolio_history) < 2:
-            return {}
-        
-        returns = np.diff(portfolio_history) / portfolio_history[:-1]
-        
-        # Total return
-        total_return = (portfolio_history[-1] - initial_capital) / initial_capital * 100
-        
-        # Annualized return
-        n_days = len(portfolio_history)
-        annualized_return = ((portfolio_history[-1] / initial_capital) ** (252 / n_days) - 1) * 100
-        
-        # Volatility
-        volatility = np.std(returns) * np.sqrt(252) * 100
-        
-        # Sharpe ratio
-        sharpe = (np.mean(returns) / (np.std(returns) + 1e-8)) * np.sqrt(252)
-        
-        # Max drawdown
-        cumulative = np.maximum.accumulate(portfolio_history)
-        drawdowns = (portfolio_history - cumulative) / cumulative
-        max_drawdown = np.min(drawdowns) * 100
-        
-        # Calmar ratio
-        calmar = annualized_return / abs(max_drawdown) if max_drawdown != 0 else 0
-        
+    def get_portfolio_summary(self) -> Dict:
+        """Get current portfolio summary"""
         return {
-            'total_return': total_return,
-            'annualized_return': annualized_return,
-            'volatility': volatility,
-            'sharpe_ratio': sharpe,
-            'max_drawdown': max_drawdown,
-            'calmar_ratio': calmar
+            'initial_capital': self.initial_capital,
+            'current_value': self.env.portfolio_value if hasattr(self.env, 'portfolio_value') else self.initial_capital,
+            'current_position': self.current_position,
+            'total_trades': len(self.trade_history),
+            'transaction_cost_pct': self.transaction_cost * 100
         }
 
+
+if __name__ == "__main__":
+    # Example usage
+    print("="*70)
+    print("Portfolio Manager - Reinforcement Learning")
+    print("="*70)
+    
+    # Create synthetic data
+    np.random.seed(42)
+    n_steps = 100
+    
+    prices = 100 + np.cumsum(np.random.randn(n_steps) * 2)
+    predictions = np.random.randn(n_steps) * 0.02  # Small predictions
+    uncertainties = np.abs(np.random.randn(n_steps) * 0.01)
+    volatilities = np.abs(np.random.randn(n_steps) * 0.015)
+    regimes = np.random.randint(0, 3, n_steps)
+    
+    # Initialize manager
+    manager = PortfolioManager(initial_capital=10000.0)
+    
+    # Train
+    print("\n🔧 Training RL agent...")
+    results = manager.train(
+        prices, predictions, uncertainties, volatilities, regimes,
+        total_timesteps=5000
+    )
+    
+    print(f"\n📊 Training Results:")
+    print(f"  Initial Capital: ${manager.initial_capital:.2f}")
+    print(f"  Final Portfolio: ${results['final_portfolio_value']:.2f}")
+    print(f"  Total Return: {results['total_return']:.2f}%")
+    print(f"  Number of Trades: {results['num_trades']}")
+    
+    # Test action
+    print(f"\n🎯 Test Action:")
+    action, position = manager.get_action(
+        portfolio_value=10500,
+        position=0.0,
+        prediction=0.02,
+        uncertainty=0.01,
+        volatility=0.015,
+        regime=1
+    )
+    print(f"  Recommended action: {['Strong Sell', 'Sell', 'Hold', 'Buy', 'Strong Buy'][action]}")
+    print(f"  Target position: {position:.2f}")

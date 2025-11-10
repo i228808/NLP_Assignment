@@ -18,24 +18,32 @@ class ElasticDriftDetector:
     """
     
     def __init__(self, 
-                 min_detectors_agree: int = 2,
-                 adwin_delta: float = 0.002,
-                 page_hinkley_threshold: float = 50.0):
+                 min_detectors_agree: int = 1,  # More sensitive: only 1 detector needs to agree
+                 adwin_delta: float = 0.001,     # Lower delta = more sensitive
+                 page_hinkley_threshold: float = 10.0):  # Lower threshold = more sensitive
         """
         Initialize drift detector
         
         Args:
-            min_detectors_agree: Minimum number of detectors that must agree
-            adwin_delta: Delta parameter for ADWIN
-            page_hinkley_threshold: Threshold for Page-Hinkley test
+            min_detectors_agree: Minimum number of detectors that must agree (1-3)
+            adwin_delta: Delta parameter for ADWIN (lower = more sensitive, range: 0.0001-0.1)
+            page_hinkley_threshold: Threshold for Page-Hinkley test (lower = more sensitive)
         """
         self.min_detectors_agree = min_detectors_agree
         
-        # Initialize multiple drift detectors
+        # Initialize multiple drift detectors with sensitive parameters
         self.detectors = {
             'adwin': drift.ADWIN(delta=adwin_delta),
-            'page_hinkley': drift.PageHinkley(threshold=page_hinkley_threshold),
-            'ddm': drift.DDM()
+            'page_hinkley': drift.PageHinkley(
+                threshold=page_hinkley_threshold,
+                min_instances=30,  # Start detecting after 30 samples
+                delta=0.005        # Sensitivity parameter
+            ),
+            'kswin': drift.KSWIN(
+                alpha=0.005,        # Significance level (lower = more sensitive)
+                window_size=100,    # Window size for detection
+                stat_size=30        # Statistical test size
+            )
         }
         
         self.drift_history = []
@@ -106,8 +114,12 @@ class ElasticDriftDetector:
         """Reset all detectors after drift is handled"""
         self.detectors = {
             'adwin': drift.ADWIN(delta=self.detectors['adwin'].delta),
-            'page_hinkley': drift.PageHinkley(threshold=50.0),
-            'ddm': drift.DDM()
+            'page_hinkley': drift.PageHinkley(
+                threshold=10.0,
+                min_instances=30,
+                delta=0.005
+            ),
+            'kswin': drift.KSWIN(alpha=0.005, window_size=100, stat_size=30)
         }
         logger.info("All drift detectors reset")
     
@@ -307,9 +319,9 @@ class ComprehensiveDriftDetectionSystem:
         config = config or {}
         
         self.drift_detector = ElasticDriftDetector(
-            min_detectors_agree=config.get('min_detectors_agree', 2),
-            adwin_delta=config.get('adwin_delta', 0.002),
-            page_hinkley_threshold=config.get('page_hinkley_threshold', 50.0)
+            min_detectors_agree=config.get('min_detectors_agree', 1),      # More sensitive default
+            adwin_delta=config.get('adwin_delta', 0.001),                   # More sensitive
+            page_hinkley_threshold=config.get('page_hinkley_threshold', 10.0)  # More sensitive
         )
         
         self.performance_monitor = PerformanceMonitor(
@@ -361,4 +373,82 @@ class ComprehensiveDriftDetectionSystem:
             'performance_metrics': self.performance_monitor.get_metrics(),
             'retraining_statistics': self.retraining_scheduler.get_statistics()
         }
+
+
+class MultiStreamDriftMonitor:
+    """
+    Monitor drift across multiple data streams (e.g., multiple stocks)
+    """
+    
+    def __init__(self, stream_ids: List[str]):
+        """
+        Initialize multi-stream monitor
+        
+        Args:
+            stream_ids: List of stream identifiers (e.g., stock symbols)
+        """
+        self.stream_ids = stream_ids
+        self.detectors = {
+            stream_id: ElasticDriftDetector() 
+            for stream_id in stream_ids
+        }
+        logger.info(f"MultiStreamDriftMonitor initialized for {len(stream_ids)} streams")
+    
+    def update(self, stream_id: str, error: float) -> Dict:
+        """
+        Update specific stream with new error
+        
+        Args:
+            stream_id: Stream identifier
+            error: Prediction error
+            
+        Returns:
+            Drift detection result for this stream
+        """
+        if stream_id not in self.detectors:
+            logger.warning(f"Unknown stream {stream_id}, creating new detector")
+            self.detectors[stream_id] = ElasticDriftDetector()
+        
+        result = self.detectors[stream_id].update(error)
+        result['stream_id'] = stream_id
+        
+        if result['drift_detected']:
+            logger.info(f"Drift detected in stream {stream_id}")
+        
+        return result
+    
+    def get_status(self, stream_id: str) -> Dict:
+        """Get drift status for specific stream"""
+        if stream_id not in self.detectors:
+            return {}
+        
+        return self.detectors[stream_id].get_drift_statistics()
+    
+    def get_all_status(self) -> Dict:
+        """Get drift status for all streams"""
+        return {
+            stream_id: detector.get_drift_statistics()
+            for stream_id, detector in self.detectors.items()
+        }
+    
+    def get_drifting_streams(self) -> List[str]:
+        """Get list of streams currently experiencing drift"""
+        drifting = []
+        for stream_id, detector in self.detectors.items():
+            stats = detector.get_drift_statistics()
+            if stats.get('error_trend') == 'increasing':
+                drifting.append(stream_id)
+        return drifting
+    
+    def reset(self, stream_id: Optional[str] = None):
+        """Reset detector(s)"""
+        if stream_id:
+            if stream_id in self.detectors:
+                self.detectors[stream_id] = ElasticDriftDetector()
+        else:
+            # Reset all
+            self.detectors = {
+                sid: ElasticDriftDetector() 
+                for sid in self.stream_ids
+            }
 

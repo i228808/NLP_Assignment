@@ -19,31 +19,45 @@ class ProphetForecaster(BaseForecaster):
         super().__init__(model_name="Prophet", horizon=horizon)
         self.dates = None
         
-    def train(self, X: np.ndarray, y: np.ndarray, dates: pd.Series = None, **kwargs) -> Dict:
+    def train(self, X: np.ndarray, y: np.ndarray = None, dates: pd.Series = None, **kwargs) -> Dict:
         """
         Train Prophet model
         
         Args:
-            X: Features (not used by Prophet, but kept for interface compatibility)
-            y: Target values
-            dates: Date series
+            X: Can be either features array or Prophet DataFrame with 'ds' and 'y' columns
+            y: Target values (optional if X is DataFrame)
+            dates: Date series (optional if X is DataFrame)
             **kwargs: Additional parameters
             
         Returns:
             Dictionary with training metrics
         """
         
-        if dates is None:
-            # Create synthetic dates
-            dates = pd.date_range(end=pd.Timestamp.now(), periods=len(y), freq='D')
-        
-        self.dates = dates
-        
-        # Prepare data for Prophet
-        df = pd.DataFrame({
-            'ds': dates,
-            'y': y
-        })
+        # Handle different input formats
+        if isinstance(X, pd.DataFrame):
+            # X is already a Prophet dataframe
+            df = X.copy()
+            if 'ds' not in df.columns or 'y' not in df.columns:
+                raise ValueError("DataFrame must have 'ds' and 'y' columns")
+            # Remove timezone if present
+            if hasattr(df['ds'].dtype, 'tz') and df['ds'].dt.tz is not None:
+                df['ds'] = df['ds'].dt.tz_localize(None)
+        else:
+            # Standard format: X, y, dates
+            if y is None:
+                raise ValueError("y must be provided if X is not a DataFrame")
+            
+            if dates is None:
+                # Create synthetic dates
+                dates = pd.date_range(end=pd.Timestamp.now(), periods=len(y), freq='D')
+            
+            self.dates = dates
+            
+            # Prepare data for Prophet
+            df = pd.DataFrame({
+                'ds': dates,
+                'y': y
+            })
         
         # Initialize and fit Prophet model
         self.model = Prophet(
@@ -89,15 +103,21 @@ class ProphetForecaster(BaseForecaster):
         # Make predictions
         forecast = self.model.predict(future)
         
-        # Extract predictions and uncertainty
-        predictions = forecast['yhat'].values[-periods:]
+        # Return full forecast for Prophet-style output
+        # But also support tuple format for compatibility
+        if periods:
+            # Extract predictions and uncertainty for last N periods
+            predictions = forecast['yhat'].values[-periods:]
+            
+            # Uncertainty from prediction intervals
+            lower = forecast['yhat_lower'].values[-periods:]
+            upper = forecast['yhat_upper'].values[-periods:]
+            uncertainties = (upper - lower) / 2
+            
+            return predictions, uncertainties
         
-        # Uncertainty from prediction intervals
-        lower = forecast['yhat_lower'].values[-periods:]
-        upper = forecast['yhat_upper'].values[-periods:]
-        uncertainties = (upper - lower) / 2
-        
-        return predictions, uncertainties
+        # Return full forecast dataframe
+        return forecast, None
     
     def evaluate(self, X: np.ndarray, y: np.ndarray) -> Dict:
         """Evaluate model (custom implementation for Prophet)"""

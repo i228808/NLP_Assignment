@@ -41,13 +41,13 @@ class ARIMAGARCHForecaster(BaseForecaster):
         except:
             return False
     
-    def train(self, X: np.ndarray, y: np.ndarray, **kwargs) -> Dict:
+    def train(self, X: np.ndarray, y: np.ndarray = None, **kwargs) -> Dict:
         """
         Train ARIMA model
         
         Args:
-            X: Features (not used, kept for interface)
-            y: Target time series
+            X: Either features (not used) or the time series itself if y is None
+            y: Target time series (optional if X contains the series)
             **kwargs: Additional parameters
             
         Returns:
@@ -55,11 +55,17 @@ class ARIMAGARCHForecaster(BaseForecaster):
         """
         
         try:
+            # Handle case where only time series is passed as X
+            if y is None:
+                time_series = X
+            else:
+                time_series = y
+            
             # Store last values for forecasting
-            self.last_values = y
+            self.last_values = time_series
             
             # Fit ARIMA model
-            self.model = ARIMA(y, order=self.arima_order)
+            self.model = ARIMA(time_series, order=self.arima_order)
             self.fitted_model = self.model.fit()
             
             self.is_trained = True
